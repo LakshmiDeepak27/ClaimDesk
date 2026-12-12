@@ -177,6 +177,14 @@ export interface ClaimDetailResponse {
     at: string;
   }>;
   triage?: TriageSummary;
+  live_payout?: {
+    estimated_payable_inr: number;
+    deductible_inr: number;
+    ncb_at_stake_inr: number;
+    zero_dep_applied: boolean;
+    car_age_months: number;
+    breakdown: DepreciationLine[];
+  };
   notifications?: OutboxNotification[];
 }
 

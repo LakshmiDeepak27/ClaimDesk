@@ -28,6 +28,7 @@ import {
 import { TrackingCarClipboardIllustration } from "../illustrations";
 import { LanguageSelector } from "./LanguageSelector";
 import { PhotoLightbox } from "./PhotoLightbox";
+import { SelectDropdown } from "./SelectDropdown";
 import type { CustomerClaimDetail, DocType, LanguageCode, PartType, PendingPhoto } from "../types";
 
 interface TrackingViewProps {
@@ -843,17 +844,14 @@ export function TrackingView({
                   <div className="est-add-pair">
                     <div className="app-field field-tight">
                       <label htmlFor="follow-est-part">Material</label>
-                      <select
+                      <SelectDropdown
                         id="follow-est-part"
+                        ariaLabel="Material"
                         value={estPart}
-                        onChange={(e) => setEstPart(e.target.value as PartType)}
-                      >
-                        {PART_TYPE_OPTIONS.map((pt) => (
-                          <option key={pt.value} value={pt.value}>
-                            {pt.label}
-                          </option>
-                        ))}
-                      </select>
+                        variant="field"
+                        options={PART_TYPE_OPTIONS}
+                        onChange={(nextPart) => setEstPart(nextPart as PartType)}
+                      />
                     </div>
                     <div className="app-field field-tight">
                       <label htmlFor="follow-est-amt">Amount (₹)</label>

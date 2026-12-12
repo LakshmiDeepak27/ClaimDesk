@@ -79,6 +79,7 @@ export interface EvidenceReviewSectionProps {
   saving: boolean;
   externalRequestTrigger?: { nonce: number; docs?: DocType[] } | null;
   onInspectPhoto: (index: number) => void;
+  onInspectDocument: (doc: ClaimDocument) => void;
   onValidatePhoto: (
     photoId: number,
     status: EvidenceValidationStatus,
@@ -105,6 +106,7 @@ export function EvidenceReviewSection({
   saving,
   externalRequestTrigger,
   onInspectPhoto,
+  onInspectDocument,
   onValidatePhoto,
   onValidateDocument,
   onSubmitDocumentRequest,
@@ -303,13 +305,36 @@ export function EvidenceReviewSection({
 
             let badge = { label: "Missing", cls: "ev-missing" };
             if (docRow) {
-              badge = formatValidationBadge(docRow.validation_status, Boolean(docRow.file_name));
+              if (docType === "PHOTOS" && !docRow.file_url && photos.length > 0) {
+                badge =
+                  flaggedPhotoCount > 0
+                    ? { label: `${flaggedPhotoCount} flagged`, cls: "ev-unclear" }
+                    : { label: `${photos.length} photo${photos.length === 1 ? "" : "s"}`, cls: "ev-valid" };
+              } else {
+                badge = formatValidationBadge(
+                  docRow.validation_status,
+                  Boolean(docRow.has_file && docRow.file_url) || Boolean(docRow.file_name),
+                );
+              }
             } else if (satisfiedByPhoto) {
               badge =
                 flaggedPhotoCount > 0
                   ? { label: `${flaggedPhotoCount} flagged`, cls: "ev-unclear" }
                   : { label: `${photos.length} uploaded`, cls: "ev-valid" };
             }
+
+            const hasViewableFile = Boolean(docRow?.has_file && docRow?.file_url);
+            const isPdfFile =
+              docRow?.mime_type === "application/pdf" ||
+              Boolean(docRow?.file_name?.toLowerCase().endsWith(".pdf"));
+            const isImageFile =
+              hasViewableFile &&
+              !isPdfFile &&
+              (Boolean(docRow?.mime_type?.startsWith("image/")) ||
+                /\.(jpe?g|png|webp)$/i.test(docRow?.file_name ?? ""));
+            const downloadUrl = docRow?.file_url
+              ? `${docRow.file_url}${docRow.file_url.includes("?") ? "&" : "?"}download=1`
+              : "";
 
             const remarkDraft = docRow ? (docRemarks[docRow.id] ?? "") : "";
             const remarkDirty = docRow
@@ -324,19 +349,35 @@ export function EvidenceReviewSection({
               >
                 <div className="ev-check-row">
                   <div className="ev-check-left">
-                    <span className={`ev-status-glyph ${badge.cls}`} aria-hidden="true">
-                      {badge.cls === "ev-valid" ? (
-                        <CheckCircleIcon className="icon-xs" />
-                      ) : badge.cls === "ev-missing" ||
-                        badge.cls === "ev-unclear" ||
-                        badge.cls === "ev-duplicate" ||
-                        badge.cls === "ev-irrelevant" ||
-                        badge.cls === "ev-needs_reupload" ? (
-                        <AlertIcon className="icon-xs" />
-                      ) : (
-                        <i className="ev-glyph-dot" />
-                      )}
-                    </span>
+                    {hasViewableFile && docRow ? (
+                      <button
+                        type="button"
+                        className={`ev-doc-mini-preview ${isPdfFile ? "is-pdf" : ""}`}
+                        onClick={() => onInspectDocument(docRow)}
+                        title={`View ${DOC_LABELS[docType] ?? docType}`}
+                        aria-label={`View ${DOC_LABELS[docType] ?? docType}`}
+                      >
+                        {isImageFile && docRow.file_url ? (
+                          <img src={docRow.file_url} alt={docRow.file_name || DOC_LABELS[docType]} />
+                        ) : (
+                          <span>PDF</span>
+                        )}
+                      </button>
+                    ) : (
+                      <span className={`ev-status-glyph ${badge.cls}`} aria-hidden="true">
+                        {badge.cls === "ev-valid" ? (
+                          <CheckCircleIcon className="icon-xs" />
+                        ) : badge.cls === "ev-missing" ||
+                          badge.cls === "ev-unclear" ||
+                          badge.cls === "ev-duplicate" ||
+                          badge.cls === "ev-irrelevant" ||
+                          badge.cls === "ev-needs_reupload" ? (
+                          <AlertIcon className="icon-xs" />
+                        ) : (
+                          <i className="ev-glyph-dot" />
+                        )}
+                      </span>
+                    )}
                     <div className="ev-check-label-group">
                       <div className="ev-check-title-line">
                         <span className="ev-check-label">{DOC_LABELS[docType] ?? docType}</span>
@@ -352,6 +393,34 @@ export function EvidenceReviewSection({
                   </div>
                   <div className="ev-check-right">
                     <span className={`ev-inline-status ${badge.cls}`}>{badge.label}</span>
+                    {hasViewableFile && docRow && (
+                      <>
+                        <button
+                          type="button"
+                          className="ev-view-btn"
+                          onClick={() => onInspectDocument(docRow)}
+                        >
+                          View
+                        </button>
+                        <a
+                          className="ev-download-btn"
+                          href={downloadUrl}
+                          download={docRow.file_name || undefined}
+                          title={`Download ${docRow.file_name || DOC_LABELS[docType]}`}
+                        >
+                          Download
+                        </a>
+                      </>
+                    )}
+                    {!hasViewableFile && docType === "PHOTOS" && photos.length > 0 && (
+                      <button
+                        type="button"
+                        className="ev-view-btn"
+                        onClick={() => onInspectPhoto(0)}
+                      >
+                        View
+                      </button>
+                    )}
                     {docRow ? (
                       <button
                         type="button"

@@ -1575,6 +1575,14 @@ export function createRouter(
         car_age_months: liveEval.car_age_months,
         breakdown: resolvedBreakdown,
       },
+      live_payout: {
+        estimated_payable_inr: liveEval.estimated_payable_inr,
+        deductible_inr: liveEval.deductible_inr,
+        ncb_at_stake_inr: liveEval.ncb_at_stake_inr,
+        zero_dep_applied: liveEval.zero_dep_applied,
+        car_age_months: liveEval.car_age_months,
+        breakdown: liveEval.breakdown,
+      },
       notifications: outbox.map((n) => ({
         ...n,
         payload: n.payload_json ? JSON.parse(String(n.payload_json)) : null,

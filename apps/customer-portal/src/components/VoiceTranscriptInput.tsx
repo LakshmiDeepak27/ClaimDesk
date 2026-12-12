@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { getSpeechLocale, LANGUAGES, type TranslationDict } from "../i18n";
 import { AlertIcon, CheckCircleIcon, MicIcon, StopIcon } from "../icons";
 import type { LanguageCode } from "../types";
+import { SelectDropdown } from "./SelectDropdown";
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -264,21 +265,20 @@ export function VoiceTranscriptInput({
         <label htmlFor={`${id}-speech-lang`} className="voice-split-label">
           Statement / speech language
         </label>
-        <select
+        <SelectDropdown
           id={`${id}-speech-lang`}
-          className="voice-speech-select"
+          ariaLabel="Statement or speech language"
           value={speechLanguage}
-          onChange={(e) => {
-            onChangeSpeechLanguage(e.target.value as LanguageCode);
+          variant="field"
+          options={LANGUAGES.map((l) => ({
+            value: l.code,
+            label: `${l.nativeName} (${getSpeechLocale(l.code)})`,
+          }))}
+          onChange={(nextLang) => {
+            onChangeSpeechLanguage(nextLang);
             onChangeConfirmed(false);
           }}
-        >
-          {LANGUAGES.map((l) => (
-            <option key={l.code} value={l.code}>
-              {l.nativeName} ({getSpeechLocale(l.code)})
-            </option>
-          ))}
-        </select>
+        />
       </div>
 
       {/* Explicit Consent before External Browser Audio Processing */}

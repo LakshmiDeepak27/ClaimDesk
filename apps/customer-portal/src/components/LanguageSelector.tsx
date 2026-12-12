@@ -1,6 +1,7 @@
 import { LANGUAGES } from "../i18n";
 import { GlobeIcon } from "../icons";
 import type { LanguageCode } from "../types";
+import { SelectDropdown } from "./SelectDropdown";
 
 interface LanguageSelectorProps {
   language: LanguageCode;
@@ -32,19 +33,17 @@ export function LanguageSelector({
   }
 
   return (
-    <label className={`lang-select-wrap ${variant === "dark" ? "is-dark" : ""}`}>
-      <GlobeIcon className="icon-xs" />
-      <select
-        aria-label="Language"
-        value={language}
-        onChange={(e) => onChange(e.target.value as LanguageCode)}
-      >
-        {LANGUAGES.map((l) => (
-          <option key={l.code} value={l.code}>
-            {l.nativeName}
-          </option>
-        ))}
-      </select>
-    </label>
+    <SelectDropdown
+      ariaLabel="Language"
+      value={language}
+      variant={variant === "dark" ? "dark" : "compact"}
+      align="right"
+      leadingIcon={<GlobeIcon className="icon-xs" />}
+      options={LANGUAGES.map((l) => ({
+        value: l.code,
+        label: l.nativeName,
+      }))}
+      onChange={onChange}
+    />
   );
 }

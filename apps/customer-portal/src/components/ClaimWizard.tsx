@@ -41,13 +41,13 @@ import type {
   EstimateLineInput,
   Garage,
   LanguageCode,
-  PartType,
   PendingPhoto,
   Policy,
 } from "../types";
 import { CarDamageSelector, DAMAGE_ZONES } from "./CarDamageSelector";
 import { LanguageSelector } from "./LanguageSelector";
 import { PhotoLightbox } from "./PhotoLightbox";
+import { SelectDropdown } from "./SelectDropdown";
 import { VoiceTranscriptInput } from "./VoiceTranscriptInput";
 
 interface ClaimWizardProps {
@@ -529,17 +529,14 @@ export function ClaimWizard(props: ClaimWizardProps) {
 
                 <div className="app-field">
                   <label htmlFor="claim-cause">{t.causeLabel}</label>
-                  <select
+                  <SelectDropdown
                     id="claim-cause"
+                    ariaLabel={t.causeLabel}
                     value={cause}
-                    onChange={(e) => onChangeCause(e.target.value)}
-                  >
-                    {CAUSE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                    variant="field"
+                    options={CAUSE_OPTIONS}
+                    onChange={onChangeCause}
+                  />
                 </div>
 
                 <div className="decl-stack">
@@ -911,21 +908,18 @@ export function ClaimWizard(props: ClaimWizardProps) {
                         </div>
                         <div className="app-field field-tight">
                           <label htmlFor={`est-type-${line.id}`}>Material</label>
-                          <select
+                          <SelectDropdown
                             id={`est-type-${line.id}`}
+                            ariaLabel="Material"
                             value={line.part_type}
-                            onChange={(e) =>
+                            variant="field"
+                            options={PART_TYPE_OPTIONS}
+                            onChange={(nextPart) =>
                               onUpdateEstimateLine(line.id, {
-                                part_type: e.target.value as PartType,
+                                part_type: nextPart,
                               })
                             }
-                          >
-                            {PART_TYPE_OPTIONS.map((pt) => (
-                              <option key={pt.value} value={pt.value}>
-                                {pt.label}
-                              </option>
-                            ))}
-                          </select>
+                          />
                         </div>
                         <div className="app-field field-tight">
                           <label htmlFor={`est-amt-${line.id}`}>Amount (₹)</label>

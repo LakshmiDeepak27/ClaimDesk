@@ -6,6 +6,7 @@ import {
   fetchClaimsQueue,
   postClaimNote,
   retryClaimTranslation,
+  runSlaNow,
   updateClaimStatus,
   updateOfficerEstimate,
   validateClaimDocument,
@@ -18,6 +19,7 @@ import {
   type PartType,
   type QueueClaim,
 } from "./api";
+import { DocumentInspectionModal, getDocLabel } from "./components/DocumentInspectionModal";
 import { EvidenceReviewSection } from "./components/EvidenceReviewSection";
 import {
   AlertIcon,
@@ -35,6 +37,7 @@ import {
   WrenchIcon,
 } from "./components/Icons";
 import { PhotoInspectionModal } from "./components/PhotoInspectionModal";
+import { SelectDropdown } from "./components/SelectDropdown";
 
 const STATUSES = [
   "SUBMITTED",
@@ -210,10 +213,12 @@ export default function App() {
   const [editingEstimateId, setEditingEstimateId] = useState<number | null>(null);
 
   // Evidence & history state
-  const [timelineTab, setTimelineTab] = useState<"history" | "audit">("history");
+  const [timelineTab, setTimelineTab] = useState<"history" | "audit" | "notifications">("history");
   const [reviewTab, setReviewTab] = useState<ReviewTab>("Evidence");
   const [photoModalIndex, setPhotoModalIndex] = useState<number | null>(null);
+  const [inspectDocId, setInspectDocId] = useState<number | null>(null);
   const [translating, setTranslating] = useState(false);
+  const [slaBusy, setSlaBusy] = useState(false);
   const [evidenceRequestTrigger, setEvidenceRequestTrigger] = useState<{
     nonce: number;
     docs?: DocType[];
@@ -263,6 +268,8 @@ export default function App() {
 
   useEffect(() => {
     setEvidenceRequestTrigger(null);
+    setInspectDocId(null);
+    setPhotoModalIndex(null);
     if (!selected) {
       setDetail(null);
       return;
@@ -598,6 +605,28 @@ export default function App() {
     setEvidenceRequestTrigger({ nonce: Date.now() });
   };
 
+  const handleRunSla = async () => {
+    if (slaBusy) return;
+    setSlaBusy(true);
+    setError("");
+    setFeedback("");
+    try {
+      const res = await runSlaNow();
+      if (res.actions.length === 0) {
+        setFeedback("SLA check completed: no overdue reminders or breaches.");
+      } else {
+        const summary = res.actions.map((a) => `${a.claim_id}: ${title(a.action)}`).join(" · ");
+        setFeedback(`SLA check (${res.actions.length}): ${summary}`);
+      }
+      setNotice(String(Date.now()));
+      await loadQueue(true);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSlaBusy(false);
+    }
+  };
+
   const c = detail?.claim;
   const hasExclusionSignal = Boolean(
     c && (!c.driver_had_valid_licence || c.alcohol_involved || c.commercial_use),
@@ -628,15 +657,26 @@ export default function App() {
 
   return (
     <div className="ops-app">
-      {/* Top dark navigation bar matching Customer Portal */}
+      {/* Clean white top bar matching ClaimDesk brand & Customer Portal */}
       <header className="ops-top">
         <div className="ops-brand-wrap">
-          <span className="claimdesk-logo-pill">
-            <img src="/claimdesk-logo.png" alt="ClaimDesk" className="claimdesk-logo-badge-img" />
-          </span>
+          <img
+            src="/claimdesk-logo.png"
+            alt="ClaimDesk — Motor claims, made simple."
+            className="claimdesk-logo-light"
+          />
+          <span className="ops-brand-divider" aria-hidden="true" />
           <span className="ops-brand-sub">Operations workspace</span>
         </div>
         <div className="ops-top-right">
+          <button
+            type="button"
+            className="ops-top-btn"
+            disabled={slaBusy}
+            onClick={() => void handleRunSla()}
+          >
+            {slaBusy ? "Running SLA…" : "Run SLA check"}
+          </button>
           <button
             type="button"
             className="ops-top-icon-btn"
@@ -781,40 +821,57 @@ export default function App() {
           {showFiltersDrawer && (
             <div className="inbox-adv-filters">
               <div className="filters">
-                <label>
-                  Status
-                  <select value={status} onChange={(e) => setStatus(e.target.value)}>
-                    <option value="">All ({statusCounts.ALL ?? total})</option>
-                    {STATUSES.map((s) => (
-                      <option key={s} value={s}>
-                        {title(s)} ({statusCounts[s] ?? 0})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Type
-                  <select value={type} onChange={(e) => setType(e.target.value)}>
-                    <option value="">All types</option>
-                    {["accident", "glass", "flood", "theft"].map((s) => (
-                      <option key={s} value={s}>
-                        {title(s)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <div className="filter-field">
+                  <span className="filter-field-label">Status</span>
+                  <SelectDropdown
+                    size="sm"
+                    ariaLabel="Filter by claim status"
+                    value={status}
+                    options={[
+                      { value: "", label: `All (${statusCounts.ALL ?? total})` },
+                      ...STATUSES.map((s) => ({
+                        value: s,
+                        label: `${title(s)} (${statusCounts[s] ?? 0})`,
+                      })),
+                    ]}
+                    onChange={setStatus}
+                  />
+                </div>
+                <div className="filter-field">
+                  <span className="filter-field-label">Type</span>
+                  <SelectDropdown
+                    size="sm"
+                    ariaLabel="Filter by incident type"
+                    value={type}
+                    align="right"
+                    options={[
+                      { value: "", label: "All types" },
+                      ...(["accident", "glass", "flood", "theft"] as const).map((s) => ({
+                        value: s,
+                        label: title(s),
+                      })),
+                    ]}
+                    onChange={setType}
+                  />
+                </div>
               </div>
-              <label className="sort-label">
-                Sort order
-                <select value={sort} onChange={(e) => setSort(e.target.value)}>
-                  <option value="newest">Created: newest first</option>
-                  <option value="oldest">Created: oldest first</option>
-                  <option value="status_updated_desc">Status updated: recent</option>
-                  <option value="status_updated_asc">Status updated: oldest</option>
-                  <option value="reported_desc">Reported: newest</option>
-                  <option value="reported_asc">Reported: oldest</option>
-                </select>
-              </label>
+              <div className="sort-label">
+                <span className="filter-field-label">Sort order</span>
+                <SelectDropdown
+                  size="sm"
+                  ariaLabel="Sort claims queue"
+                  value={sort}
+                  options={[
+                    { value: "newest", label: "Created: newest first" },
+                    { value: "oldest", label: "Created: oldest first" },
+                    { value: "status_updated_desc", label: "Status updated: recent" },
+                    { value: "status_updated_asc", label: "Status updated: oldest" },
+                    { value: "reported_desc", label: "Reported: newest" },
+                    { value: "reported_asc", label: "Reported: oldest" },
+                  ]}
+                  onChange={setSort}
+                />
+              </div>
             </div>
           )}
 
@@ -1106,6 +1163,53 @@ export default function App() {
                         </div>
                       </div>
 
+                      {detail.triage && (
+                        <section className="detail-card triage-summary-card" aria-label="Automated triage summary">
+                          <div className="card-title">
+                            <div className="triage-title-group">
+                              <h2>Automated triage &amp; payout</h2>
+                              <span className="triage-rule-pill">{detail.triage.rule}</span>
+                            </div>
+                            <span>Persisted rule output · Officer decides</span>
+                          </div>
+                          <p className="triage-reason-line">{detail.triage.reason}</p>
+                          <div className="triage-kpis">
+                            <div>
+                              <small>Estimated payable</small>
+                              <b className="tabular">{formatInr((detail.live_payout ?? detail.triage).estimated_payable_inr)}</b>
+                            </div>
+                            <div>
+                              <small>Deductible</small>
+                              <b className="tabular">{formatInr((detail.live_payout ?? detail.triage).deductible_inr)}</b>
+                            </div>
+                            <div>
+                              <small>Depreciation</small>
+                              <b>
+                                {(detail.live_payout ?? detail.triage).zero_dep_applied
+                                  ? "Zero-Dep (0%)"
+                                  : `Standard (${(detail.live_payout ?? detail.triage).car_age_months}m)`}
+                              </b>
+                            </div>
+                            <div>
+                              <small>NCB at stake</small>
+                              <b className="tabular">{formatInr((detail.live_payout ?? detail.triage).ncb_at_stake_inr)}</b>
+                            </div>
+                          </div>
+                          {detail.triage.flags.length > 0 && (
+                            <div className="triage-flags-row">
+                              {detail.triage.flags.map((flag) => (
+                                <span
+                                  key={flag}
+                                  className={`triage-flag-pill ${flag.includes("EXCLUSION") || flag.includes("INACTIVE") || flag.includes("DUPLICATE") ? "is-warn" : ""}`}
+                                >
+                                  {flag}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </section>
+                      )}
+
                       <section className="detail-card summary-card">
                         <div className="card-title">
                           <h2>Incident overview &amp; statement</h2>
@@ -1277,6 +1381,7 @@ export default function App() {
                       saving={saving}
                       externalRequestTrigger={evidenceRequestTrigger}
                       onInspectPhoto={(idx) => setPhotoModalIndex(idx)}
+                      onInspectDocument={(doc) => setInspectDocId(doc.id)}
                       onValidatePhoto={handleValidatePhoto}
                       onValidateDocument={handleValidateDocument}
                       onSubmitDocumentRequest={handleEvidenceDocumentRequest}
@@ -1285,6 +1390,7 @@ export default function App() {
 
                   {/* ESTIMATE TAB */}
                   {reviewTab === "Estimate" && (
+                    <div className="estimate-stack">
                     <section className="detail-card">
                       <div className="card-title">
                         <div>
@@ -1360,17 +1466,16 @@ export default function App() {
                             placeholder="Part or labour item"
                             maxLength={160}
                           />
-                          <select
-                            aria-label="Estimate part type"
+                          <SelectDropdown
+                            size="sm"
+                            ariaLabel="Estimate part type"
                             value={estPart}
-                            onChange={(e) => setEstPart(e.target.value as PartType)}
-                          >
-                            {PART_TYPES.map((pt) => (
-                              <option key={pt} value={pt}>
-                                {title(pt)}
-                              </option>
-                            ))}
-                          </select>
+                            options={PART_TYPES.map((pt) => ({
+                              value: pt,
+                              label: title(pt),
+                            }))}
+                            onChange={(nextPart) => setEstPart(nextPart as PartType)}
+                          />
                           <div className="inr-input-wrap">
                             <span>₹</span>
                             <input
@@ -1421,6 +1526,60 @@ export default function App() {
                         </div>
                       </form>
                     </section>
+
+                    {(detail.live_payout ?? detail.triage) && (
+                      <section className="detail-card">
+                        <div className="card-title">
+                          <h2>Depreciation &amp; payout calculation</h2>
+                          <span>
+                            {(detail.live_payout ?? detail.triage)!.zero_dep_applied
+                              ? "Zero-Dep active"
+                              : `${(detail.live_payout ?? detail.triage)!.car_age_months}m car age`}
+                          </span>
+                        </div>
+                        {(detail.live_payout ?? detail.triage)!.breakdown.length > 0 ? (
+                          <div className="dep-table">
+                            <div className="dep-row head">
+                              <span>Item</span>
+                              <span>Part</span>
+                              <span>Gross</span>
+                              <span>Dep %</span>
+                              <span>Net</span>
+                            </div>
+                            {(detail.live_payout ?? detail.triage)!.breakdown.map((b, idx) => (
+                              <div className="dep-row" key={`${b.item}-${idx}`}>
+                                <span>{b.item}</span>
+                                <span>{title(b.part_type)}</span>
+                                <span className="tabular">{formatInr(b.gross_inr)}</span>
+                                <span className="tabular">{Math.round(b.depreciation_rate * 100)}%</span>
+                                <b className="tabular">{formatInr(b.net_inr)}</b>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="subtle">
+                            {c.claim_type === "theft"
+                              ? `Theft settlement calculated from IDV (${formatInr(c.idv_inr)}).`
+                              : "No line-by-line depreciation lines recorded."}
+                          </p>
+                        )}
+                        <div className="dep-totals-bar">
+                          <span>
+                            Compulsory deductible:{" "}
+                            <b>−{formatInr((detail.live_payout ?? detail.triage)!.deductible_inr)}</b>
+                          </span>
+                          <span>
+                            NCB at stake:{" "}
+                            <b>{formatInr((detail.live_payout ?? detail.triage)!.ncb_at_stake_inr)}</b>
+                          </span>
+                          <span className="dep-net-total">
+                            Estimated payable:{" "}
+                            <b>{formatInr((detail.live_payout ?? detail.triage)!.estimated_payable_inr)}</b>
+                          </span>
+                        </div>
+                      </section>
+                    )}
+                    </div>
                   )}
 
                   {/* POLICY TAB */}
@@ -1541,32 +1700,54 @@ export default function App() {
                             >
                               Audit log ({detail.audit_trail.length})
                             </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={timelineTab === "notifications"}
+                              className={`q-chip ${timelineTab === "notifications" ? "active" : ""}`}
+                              onClick={() => setTimelineTab("notifications")}
+                            >
+                              Outbox ({detail.notifications?.length ?? 0})
+                            </button>
                           </div>
                         </div>
 
                         {timelineTab === "history" ? (
                           <div className="timeline-list">
-                            {detail.history.map((h, i) => (
-                              <div className="history-item" key={i}>
-                                <span className="timeline-track">
-                                  <i />
-                                </span>
-                                <div className="timeline-content">
-                                  <b>{title(h.to_status)}</b>
-                                  <span>{h.note || "Status recorded"}</span>
-                                  {h.customer_message && (
-                                    <span className="hist-cust-pill">
-                                      Customer saw: {h.customer_message}
-                                    </span>
-                                  )}
-                                  <small>
-                                    {h.changed_at} · {h.actor}
-                                  </small>
+                            {detail.history.map((h, i) => {
+                              const isCustomerUpload =
+                                h.actor === "customer" &&
+                                Boolean(h.note?.toLowerCase().includes("uploaded"));
+                              return (
+                                <div
+                                  className={`history-item ${isCustomerUpload ? "is-new-upload" : ""}`}
+                                  key={i}
+                                >
+                                  <span className="timeline-track">
+                                    <i className={h.actor === "customer" ? "cust-dot" : ""} />
+                                  </span>
+                                  <div className="timeline-content">
+                                    <b>
+                                      {title(h.to_status)}
+                                      {isCustomerUpload && (
+                                        <span className="new-submission-tag">New upload</span>
+                                      )}
+                                    </b>
+                                    <span>{h.note || "Status recorded"}</span>
+                                    {h.customer_message && (
+                                      <span className="hist-cust-pill">
+                                        Customer saw: {h.customer_message}
+                                      </span>
+                                    )}
+                                    <small>
+                                      {h.changed_at} · {h.actor}
+                                    </small>
+                                  </div>
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
-                        ) : (
+                        ) : timelineTab === "audit" ? (
                           <div className="timeline-list">
                             {detail.audit_trail.length ? (
                               detail.audit_trail.map((a) => (
@@ -1585,6 +1766,29 @@ export default function App() {
                               ))
                             ) : (
                               <p className="subtle">No post-seed audit entries yet.</p>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="timeline-list">
+                            {detail.notifications && detail.notifications.length > 0 ? (
+                              detail.notifications.map((n) => (
+                                <div className="history-item" key={n.id}>
+                                  <span className="timeline-track">
+                                    <i className="audit-dot" />
+                                  </span>
+                                  <div className="timeline-content">
+                                    <b>
+                                      {n.template} · {n.recipient === "ops_lead" ? "Ops Lead" : "Customer"}
+                                    </b>
+                                    <span>{n.payload?.detail || n.status}</span>
+                                    <small>
+                                      {n.created_at} · {n.status}
+                                    </small>
+                                  </div>
+                                </div>
+                              ))
+                            ) : (
+                              <p className="subtle">No outbox notifications recorded.</p>
                             )}
                           </div>
                         )}
@@ -1839,20 +2043,19 @@ export default function App() {
                 ))}
               </div>
 
-              <label className="modal-field">
-                Target claim status
-                <select
+              <div className="modal-field">
+                <span>Target claim status</span>
+                <SelectDropdown
                   disabled={saving}
+                  ariaLabel="Target claim status"
                   value={nextStatus}
-                  onChange={(e) => setNextStatus(e.target.value)}
-                >
-                  {STATUSES.map((s) => (
-                    <option key={s} value={s}>
-                      {title(s)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  options={STATUSES.map((s) => ({
+                    value: s,
+                    label: title(s),
+                  }))}
+                  onChange={setNextStatus}
+                />
+              </div>
 
               <label className="modal-field">
                 {nextStatus === "REJECTED"
@@ -1907,6 +2110,23 @@ export default function App() {
           onClose={() => setPhotoModalIndex(null)}
         />
       )}
+
+      {inspectDocId !== null &&
+        (() => {
+          const activeDoc = detail?.documents.find((d) => d.id === inspectDocId);
+          if (!activeDoc || !activeDoc.file_url) return null;
+          return (
+            <DocumentInspectionModal
+              documentItem={activeDoc}
+              docLabel={getDocLabel(activeDoc.doc_type)}
+              saving={saving}
+              onValidateDocument={(docId, st, remark) =>
+                void handleValidateDocument(docId, st, remark)
+              }
+              onClose={() => setInspectDocId(null)}
+            />
+          );
+        })()}
 
       {pendingConfirm && (
         <div

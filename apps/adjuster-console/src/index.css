@@ -127,17 +127,17 @@ textarea {
   background: var(--bg-page);
 }
 
-/* ======== Top Dark Navigation Bar (Matches Customer Portal) ======== */
+/* ======== Clean White Brand Top Navigation Bar (Matches ClaimDesk Logo & Customer Portal) ======== */
 .ops-top {
-  height: 58px;
+  height: 60px;
   flex: none;
-  background: var(--navy-900);
-  color: #ffffff;
+  background: #ffffff;
+  color: var(--navy-900);
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 22px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .ops-brand-wrap {
@@ -146,27 +146,23 @@ textarea {
   gap: 12px;
 }
 
-.claimdesk-logo-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: #ffffff;
-  border-radius: 999px;
-  padding: 5px 12px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
-}
-
-.claimdesk-logo-badge-img {
-  height: 24px;
+.claimdesk-logo-light {
+  height: 38px;
   width: auto;
   display: block;
   object-fit: contain;
 }
 
+.ops-brand-divider {
+  width: 1px;
+  height: 22px;
+  background: var(--border-strong);
+}
+
 .ops-brand-sub {
   font-size: 13px;
-  font-weight: 500;
-  color: var(--navy-200);
+  font-weight: 600;
+  color: var(--navy-500);
 }
 
 .ops-top-right {
@@ -175,13 +171,37 @@ textarea {
   gap: 10px;
 }
 
+.ops-top-btn {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: #f8f7fc;
+  color: var(--navy-900);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.ops-top-btn:hover:not(:disabled) {
+  background: #f3efff;
+  border-color: #c4b5fd;
+  color: #5414d6;
+}
+
+.ops-top-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .ops-top-icon-btn {
   width: 34px;
   height: 34px;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  background: rgba(255, 255, 255, 0.08);
-  color: #ffffff;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: #f8f7fc;
+  color: var(--navy-700);
   display: grid;
   place-items: center;
   cursor: pointer;
@@ -189,8 +209,9 @@ textarea {
 }
 
 .ops-top-icon-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.16);
-  border-color: rgba(255, 255, 255, 0.34);
+  background: #f3efff;
+  border-color: #c4b5fd;
+  color: #5414d6;
 }
 
 .ops-top-icon-btn:disabled {
@@ -201,12 +222,12 @@ textarea {
 .agent {
   font-size: 12.5px;
   font-weight: 600;
-  color: #ffffff;
+  color: var(--navy-900);
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #f8f7fc;
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
   padding: 5px 12px;
 }
@@ -415,10 +436,17 @@ textarea {
 }
 
 .filters label,
+.filter-field,
 .sort-label {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--navy-500);
+}
+
+.filter-field-label {
   font-size: 10.5px;
   font-weight: 600;
   color: var(--navy-500);
@@ -1300,6 +1328,112 @@ textarea {
   background: var(--teal-50);
   border-color: var(--teal-600);
   color: var(--teal-700);
+}
+
+.ev-doc-mini-preview {
+  width: 42px;
+  height: 30px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--navy-50);
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex: none;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+
+.ev-doc-mini-preview:hover {
+  border-color: var(--teal-600);
+  transform: scale(1.04);
+}
+
+.ev-doc-mini-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ev-doc-mini-preview.is-pdf {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #b91c1c;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.ev-view-btn,
+.ev-download-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 700;
+  text-decoration: none;
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.ev-view-btn {
+  border: 1px solid var(--teal-100);
+  background: var(--teal-50);
+  color: var(--teal-700);
+}
+
+.ev-view-btn:hover {
+  background: var(--teal-600);
+  border-color: var(--teal-600);
+  color: #ffffff;
+}
+
+.ev-download-btn {
+  border: 1px solid var(--border-subtle);
+  background: #ffffff;
+  color: var(--navy-600);
+}
+
+.ev-download-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--navy-900);
+  background: var(--bg-page);
+}
+
+.doc-action-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.ops-lightbox-stage.is-pdf-stage {
+  padding: 0;
+  display: block;
+}
+
+.doc-pdf-frame {
+  width: 100%;
+  height: 70vh;
+  border: 0;
+  display: block;
+  background: #ffffff;
+}
+
+.ops-lightbox-card.is-fullscreen .doc-pdf-frame {
+  height: calc(100vh - 110px);
+}
+
+.doc-unsupported-preview {
+  text-align: center;
+  color: #ffffff;
+  display: grid;
+  gap: 12px;
+  place-items: center;
 }
 
 .ev-check-drawer {
@@ -2763,6 +2897,134 @@ textarea {
   flex-wrap: wrap;
 }
 
+/* ======== Custom ClaimDesk Dropdowns ======== */
+.cd-select {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.cd-select-trigger {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: #ffffff;
+  color: var(--navy-900);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.cd-select--sm .cd-select-trigger {
+  min-height: 32px;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+
+.cd-select--md .cd-select-trigger {
+  min-height: 38px;
+  padding: 7px 11px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.cd-select.is-open .cd-select-trigger,
+.cd-select-trigger:focus-visible {
+  border-color: var(--teal-600);
+  box-shadow: 0 0 0 3px rgba(98, 30, 235, 0.12);
+}
+
+.cd-select-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cd-select-chevron {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--navy-400);
+  transition: transform 160ms ease;
+}
+
+.cd-select.is-open .cd-select-chevron {
+  transform: rotate(180deg);
+  color: var(--teal-600);
+}
+
+.cd-select-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  z-index: 95;
+  min-width: 100%;
+  width: max-content;
+  max-width: 280px;
+  max-height: 240px;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 5px;
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 14px 32px rgba(22, 11, 56, 0.16);
+}
+
+.cd-select-menu.align-left {
+  left: 0;
+}
+
+.cd-select-menu.align-right {
+  right: 0;
+}
+
+.cd-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--navy-900);
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+.cd-select-option:hover {
+  background: var(--navy-50);
+}
+
+.cd-select-option.is-selected {
+  background: var(--teal-50);
+  color: var(--teal-600);
+  font-weight: 700;
+}
+
+.cd-select-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cd-select-check {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--teal-600);
+}
+
 /* ======== Responsive Breakpoints ======== */
 @media (max-width: 1180px) {
   .ops-shell {
@@ -2814,5 +3076,163 @@ textarea {
   .est-form-grid,
   .kpi-strip {
     grid-template-columns: 1fr;
+  }
+}
+
+/* ======== Level 2 Triage, Live Depreciation & Activity Outbox ======== */
+.estimate-stack {
+  display: grid;
+  gap: 14px;
+}
+
+.triage-summary-card {
+  border-color: #dcd3fa;
+  background: #fcfbff;
+}
+
+.triage-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.triage-title-group h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.triage-rule-pill {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #621eeb;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.triage-reason-line {
+  margin: 6px 0 12px;
+  font-size: 13px;
+  color: #2d2647;
+  line-height: 1.45;
+}
+
+.triage-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid #e9e4f9;
+}
+
+.triage-kpis small {
+  display: block;
+  font-size: 11px;
+  color: var(--navy-400);
+  margin-bottom: 2px;
+}
+
+.triage-kpis b {
+  font-size: 14px;
+  color: var(--navy-900);
+}
+
+.triage-flags-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.triage-flag-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: #eef2ff;
+  color: #3730a3;
+  border: 1px solid #c7d2fe;
+}
+
+.triage-flag-pill.is-warn {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.dep-table {
+  display: grid;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  overflow: hidden;
+  margin-top: 8px;
+}
+
+.dep-row {
+  display: grid;
+  grid-template-columns: 2fr 0.8fr 0.9fr 0.6fr 1fr;
+  gap: 8px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  border-bottom: 1px solid #f1f5f9;
+  align-items: center;
+}
+
+.dep-row:last-child {
+  border-bottom: 0;
+}
+
+.dep-row.head {
+  background: #f8fafc;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--navy-400);
+}
+
+.dep-totals-bar {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-strong);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  color: var(--navy-500);
+}
+
+.dep-net-total {
+  color: var(--navy-900);
+  font-size: 13.5px;
+}
+
+.history-item.is-new-upload {
+  background: #f7f4ff;
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border: 1px solid #e3d8fc;
+}
+
+.timeline-track i.cust-dot {
+  background: #621eeb;
+}
+
+.new-submission-tag {
+  margin-left: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #621eeb;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+@media (max-width: 1020px) {
+  .triage-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
