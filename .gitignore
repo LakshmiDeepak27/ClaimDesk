@@ -1,0 +1,22 @@
+# dependencies
+node_modules/
+
+# build output
+dist/
+build/
+
+# local databases
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# env & logs
+.env
+.env.*
+*.log
+npm-debug.log*
+
+# os / editor
+.DS_Store
+Thumbs.db

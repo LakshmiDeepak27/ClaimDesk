@@ -1,0 +1,23 @@
+{
+  "name": "claimora",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Motor insurance claims management platform — monorepo root",
+  "workspaces": [
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "concurrently -n api,customer,adjuster -c blue,green,magenta \"npm:dev:api\" \"npm:dev:customer\" \"npm:dev:adjuster\"",
+    "dev:api": "npm run dev --workspace apps/api",
+    "dev:customer": "npm run dev --workspace apps/customer-portal",
+    "dev:adjuster": "npm run dev --workspace apps/adjuster-console",
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}
