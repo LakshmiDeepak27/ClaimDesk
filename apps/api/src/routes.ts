@@ -6,11 +6,13 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DOC_TYPES, PART_TYPES } from "./schema.js";
+import { DOC_TYPES, EVIDENCE_VALIDATION_STATES, PART_TYPES } from "./schema.js";
 import { istNow } from "./time.js";
 import {
+  MAX_TRANSLATION_INPUT_CHARS,
   SUPPORTED_LANGUAGES,
-  computeTranslationHash,
+  planClaimTranslation,
+  processTranslationJob,
   translateAnyLanguageToEnglish,
   translateIncidentDescription,
   type SupportedLanguage,
@@ -104,6 +106,29 @@ function resolveOfficerActor(req: express.Request, fallback = "officer"): string
     return headerActor.trim().slice(0, 80);
   }
   return fallback;
+}
+
+function requireStrictOfficerRole(req: express.Request, res: express.Response): boolean {
+  const role = String(req.headers["x-claimdesk-role"] ?? "").trim().toLowerCase();
+  if (role !== "officer") {
+    res.status(403).json({ error: "Authorized officer role header required for translation actions" });
+    return false;
+  }
+  return true;
+}
+
+const translationRateHits = new Map<string, number[]>();
+function checkRateLimit(bucketKey: string, limit: number, windowMs: number): boolean {
+  const nowMs = Date.now();
+  const prev = translationRateHits.get(bucketKey) ?? [];
+  const active = prev.filter((ts) => nowMs - ts < windowMs);
+  if (active.length >= limit) {
+    translationRateHits.set(bucketKey, active);
+    return false;
+  }
+  active.push(nowMs);
+  translationRateHits.set(bucketKey, active);
+  return true;
 }
 
 interface MultipartFile {
@@ -527,6 +552,91 @@ export function createRouter(
     } catch (error) { db.exec("ROLLBACK;"); throw error; }
   });
 
+  // --- Officer evidence validation (photos & documents, internal remarks audited) ---
+  function handleEvidenceValidation(
+    kind: "photo" | "document",
+    req: express.Request,
+    res: express.Response,
+  ): void {
+    if (!ensureOfficerAccess(req, res)) return;
+    const claimId = String(req.params.id ?? "");
+    const rawId = kind === "photo" ? req.params.photoId : req.params.docId;
+    const targetId = Number(rawId);
+    if (!Number.isInteger(targetId) || targetId <= 0) {
+      res.status(400).json({ error: `Invalid ${kind} id` });
+      return;
+    }
+    const nextStatus = req.body?.validation_status;
+    if (!(EVIDENCE_VALIDATION_STATES as readonly unknown[]).includes(nextStatus)) {
+      res.status(400).json({ error: "Invalid validation_status" });
+      return;
+    }
+    const hasRemarkField = req.body && Object.prototype.hasOwnProperty.call(req.body, "review_remark");
+    const nextRemark =
+      typeof req.body?.review_remark === "string" ? req.body.review_remark.trim().slice(0, 500) : "";
+
+    const table = kind === "photo" ? "claim_photos" : "claim_documents";
+    const selectCols =
+      kind === "photo"
+        ? "id, file_name, mime_type, size_bytes, uploaded_at, validation_status, review_remark, reviewed_at, reviewed_by"
+        : "id, doc_type, file_name, stored_path, mime_type, size_bytes, uploaded_at, validation_status, review_remark, reviewed_at, reviewed_by";
+
+    const existing = db
+      .prepare(`SELECT ${selectCols} FROM ${table} WHERE id=? AND claim_id=?`)
+      .get(targetId, claimId) as Row | undefined;
+    if (!existing) {
+      res.status(404).json({ error: `${kind === "photo" ? "Photo" : "Document"} not found` });
+      return;
+    }
+
+    const actor = resolveOfficerActor(req, "officer");
+    const now = istNow();
+    const storedRemark: string | null = hasRemarkField
+      ? nextRemark || null
+      : typeof existing.review_remark === "string"
+        ? existing.review_remark
+        : null;
+
+    db.exec("BEGIN;");
+    try {
+      db.prepare(
+        `UPDATE ${table} SET validation_status=?, review_remark=?, reviewed_at=?, reviewed_by=? WHERE id=? AND claim_id=?`,
+      ).run(nextStatus, storedRemark, now, actor, targetId, claimId);
+
+      db.prepare(
+        "INSERT INTO audit_log (entity_type, entity_id, action, actor, payload_json, at) VALUES ('claim', ?, ?, ?, ?, ?)",
+      ).run(
+        claimId,
+        kind === "photo" ? "photo_validated" : "document_validated",
+        actor,
+        JSON.stringify({
+          target_id: targetId,
+          doc_type: existing.doc_type ?? undefined,
+          file_name: existing.file_name ?? undefined,
+          previous_status: existing.validation_status,
+          validation_status: nextStatus,
+          review_remark: storedRemark ?? undefined,
+        }),
+        now,
+      );
+      db.exec("COMMIT;");
+    } catch (error) {
+      db.exec("ROLLBACK;");
+      throw error;
+    }
+
+    const updated = db.prepare(`SELECT ${selectCols} FROM ${table} WHERE id=?`).get(targetId) as Row;
+    res.json(kind === "photo" ? { photo: updated } : { document: updated });
+  }
+
+  router.patch("/claims/:id/photos/:photoId/validation", (req, res) => {
+    handleEvidenceValidation("photo", req, res);
+  });
+
+  router.patch("/claims/:id/documents/:docId/validation", (req, res) => {
+    handleEvidenceValidation("document", req, res);
+  });
+
   router.delete("/claims/:id/estimate/:itemId", (req, res) => {
     if (!ensureOfficerAccess(req, res)) return;
     const itemId = Number(req.params.itemId);
@@ -731,16 +841,17 @@ export function createRouter(
       }
       const reportedAt = isStr(body.reported_at) ? body.reported_at : now;
 
-      // Translate native-language descriptions via PO-authorized provider if configured.
-      // Translation failures never block claim submission.
-      const translation = await translateIncidentDescription(
+      // Plan translation synchronously (returns PENDING, SUCCESS from cache, UNAVAILABLE, or NOT_NEEDED).
+      // Claim submission NEVER waits on external translation HTTP requests.
+      const translation = planClaimTranslation(
         db,
         sourceLanguage,
         cleanDescription,
         options.translationConfig,
       );
 
-      // Atomic: claim + optional children + initial history + audit_log commit together.
+      let pendingJobId: number | null = null;
+      // Atomic: claim + optional children + initial history + optional translation job + audit_log commit together.
       db.exec("BEGIN;");
       try {
         db.prepare(
@@ -750,8 +861,8 @@ export function createRouter(
              cause, status, status_updated_at, reminders_sent, last_reminder_at,
              approved_amount_inr, created_at,
              source_language, original_description, english_translation,
-             translation_status, translation_error, translated_at, translation_provider, damaged_areas_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED', ?, 0, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             translation_status, translation_error, translation_warning, translated_at, translation_provider, damaged_areas_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED', ?, 0, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           claimId, policy.policy_no, garageId, claimType, incidentDate, reportedAt,
           cleanDescription,
@@ -764,10 +875,20 @@ export function createRouter(
           translation.english_translation,
           translation.translation_status,
           translation.translation_error,
+          translation.translation_warning,
           translation.translated_at,
           translation.translation_provider,
           damagedAreasJson,
         );
+        if (translation.needsAsyncJob) {
+          const jobTx = db
+            .prepare(
+              `INSERT INTO translation_jobs (claim_id, source_language, source_text, status, attempts, created_at, updated_at)
+               VALUES (?, ?, ?, 'PENDING', 0, ?, ?)`,
+            )
+            .run(claimId, translation.effectiveLanguage, translation.original_description, now, now);
+          pendingJobId = Number(jobTx.lastInsertRowid);
+        }
         for (const docType of uniqueDocs) {
           db.prepare("INSERT OR IGNORE INTO claim_documents (claim_id, doc_type) VALUES (?, ?)").run(claimId, docType);
         }
@@ -790,6 +911,7 @@ export function createRouter(
             documents_submitted: uniqueDocs,
             source_language: translation.source_language,
             translation_status: translation.translation_status,
+            translation_job_id: pendingJobId ?? undefined,
           }),
           now,
         );
@@ -797,6 +919,13 @@ export function createRouter(
       } catch (error) {
         db.exec("ROLLBACK;");
         throw error;
+      }
+
+      if (pendingJobId !== null) {
+        const jobToRun = pendingJobId;
+        setImmediate(() => {
+          void processTranslationJob(db, claimId, jobToRun, options.translationConfig);
+        });
       }
 
       res.status(201).json({
@@ -810,22 +939,29 @@ export function createRouter(
         source_language: translation.source_language,
         translation_status: translation.translation_status,
         english_translation: translation.english_translation,
+        translation_warning: translation.translation_warning,
       });
     } catch (err) {
       next(err);
     }
   });
 
-  // --- POST /api/translate -------------------------------------------------
+  // --- POST /api/translate (officer-only + rate-limited) ------------------
   router.post("/translate", async (req, res, next) => {
     try {
+      if (!requireStrictOfficerRole(req, res)) return;
+      const clientKey = req.ip || "local";
+      if (!checkRateLimit(`preview:${clientKey}`, 20, 60_000)) {
+        res.status(429).json({ error: "Rate limit exceeded for translation requests. Wait 60 seconds." });
+        return;
+      }
       const rawText = typeof req.body?.text === "string" ? req.body.text.trim() : "";
       if (!rawText) {
         res.status(400).json({ error: "Text to translate is required." });
         return;
       }
-      if (rawText.length > 2000) {
-        res.status(400).json({ error: "Text must be 2000 characters or less." });
+      if (rawText.length > MAX_TRANSLATION_INPUT_CHARS) {
+        res.status(400).json({ error: `Text must be ${MAX_TRANSLATION_INPUT_CHARS} characters or less.` });
         return;
       }
       const sourceLang =
@@ -843,55 +979,83 @@ export function createRouter(
     }
   });
 
-  // --- POST /api/claims/:id/translate --------------------------------------
+  // --- POST /api/claims/:id/translate (officer retry with auth + rate limit) ---
   router.post("/claims/:id/translate", async (req, res, next) => {
     try {
+      if (!requireStrictOfficerRole(req, res)) return;
+      const claimId = String(req.params.id ?? "");
+      const clientKey = req.ip || "local";
+      if (
+        !checkRateLimit(`claim-retry:${claimId}`, 5, 60_000) ||
+        !checkRateLimit(`ip-retry:${clientKey}`, 20, 60_000)
+      ) {
+        res.status(429).json({ error: "Too many translation retry attempts. Please wait a minute." });
+        return;
+      }
+
       const claim = db
         .prepare("SELECT claim_id, source_language, original_description, description FROM claims WHERE claim_id = ?")
-        .get(req.params.id) as
+        .get(claimId) as
         | { claim_id: string; source_language: SupportedLanguage; original_description: string | null; description: string }
         | undefined;
       if (!claim) {
-        res.status(404).json({ error: `Claim not found: ${req.params.id}` });
+        res.status(404).json({ error: `Claim not found: ${claimId}` });
         return;
       }
-      const sourceText = (claim.original_description || claim.description).trim();
+      const sourceText = (claim.original_description || claim.description).trim().slice(0, MAX_TRANSLATION_INPUT_CHARS);
       const sourceLang: SupportedLanguage = (SUPPORTED_LANGUAGES as readonly string[]).includes(claim.source_language)
         ? claim.source_language
         : "en";
-
-      if (req.body?.force === true && sourceLang !== "en") {
-        const hash = computeTranslationHash(sourceLang, sourceText);
-        db.prepare("DELETE FROM translation_cache WHERE source_hash = ?").run(hash);
-      }
 
       const outcome = await translateIncidentDescription(
         db,
         sourceLang,
         sourceText,
         options.translationConfig,
+        req.body?.force === true,
       );
       const now = istNow();
+      const actor = resolveOfficerActor(req, "officer");
 
       db.exec("BEGIN;");
       try {
         db.prepare(
           `UPDATE claims
-           SET english_translation = ?, translation_status = ?, translation_error = ?, translated_at = ?, translation_provider = ?
+           SET english_translation = ?, translation_status = ?, translation_error = ?, translation_warning = ?, translated_at = ?, translation_provider = ?
            WHERE claim_id = ?`,
         ).run(
           outcome.english_translation,
           outcome.translation_status,
           outcome.translation_error,
+          outcome.translation_warning,
           outcome.translated_at,
           outcome.translation_provider,
           claim.claim_id,
         );
         db.prepare(
-          "INSERT INTO audit_log (entity_type, entity_id, action, actor, payload_json, at) VALUES ('claim', ?, 'translation_attempted', 'officer', ?, ?)",
+          `INSERT INTO translation_jobs (claim_id, source_language, source_text, status, attempts, error, created_at, updated_at, completed_at)
+           VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`,
         ).run(
           claim.claim_id,
-          JSON.stringify({ status: outcome.translation_status, cached: outcome.cached, error: outcome.translation_error }),
+          sourceLang,
+          sourceText,
+          outcome.translation_status,
+          outcome.translation_error,
+          now,
+          now,
+          outcome.translation_status === "SUCCESS" ? now : null,
+        );
+        db.prepare(
+          "INSERT INTO audit_log (entity_type, entity_id, action, actor, payload_json, at) VALUES ('claim', ?, 'translation_attempted', ?, ?, ?)",
+        ).run(
+          claim.claim_id,
+          actor,
+          JSON.stringify({
+            status: outcome.translation_status,
+            cached: outcome.cached,
+            warning: outcome.translation_warning ?? undefined,
+            error: outcome.translation_error ?? undefined,
+          }),
           now,
         );
         db.exec("COMMIT;");
@@ -922,10 +1086,10 @@ export function createRouter(
       .prepare("SELECT id, item, part_type, amount_inr FROM claim_estimate_items WHERE claim_id = ? ORDER BY id")
       .all(claimId);
     const documents = db
-      .prepare("SELECT id, doc_type, file_name, stored_path, uploaded_at FROM claim_documents WHERE claim_id = ? ORDER BY id")
+      .prepare("SELECT id, doc_type, file_name, stored_path, mime_type, size_bytes, uploaded_at, validation_status, review_remark, reviewed_at, reviewed_by FROM claim_documents WHERE claim_id = ? ORDER BY id")
       .all(claimId);
     const photos = (db
-      .prepare("SELECT id, file_name, mime_type, size_bytes, uploaded_at FROM claim_photos WHERE claim_id = ? ORDER BY id")
+      .prepare("SELECT id, file_name, mime_type, size_bytes, uploaded_at, validation_status, review_remark, reviewed_at, reviewed_by FROM claim_photos WHERE claim_id = ? ORDER BY id")
       .all(claimId) as Row[]).map((photo) => ({ ...photo, url: `/api/claims/${claimId}/evidence/${photo.id}?policy_no=${encodeURIComponent(String(claim.policy_no))}&reg_no=${encodeURIComponent(String(claim.vehicle_reg_no))}` }));
     const present = new Set((documents as Row[]).map((d) => String(d.doc_type)));
     if (photos.length > 0) present.add("PHOTOS");

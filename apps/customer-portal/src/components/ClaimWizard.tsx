@@ -53,6 +53,9 @@ import { VoiceTranscriptInput } from "./VoiceTranscriptInput";
 interface ClaimWizardProps {
   step: number;
   language: LanguageCode;
+  speechLanguage: LanguageCode;
+  transcriptConfirmed: boolean;
+  usedVoiceInput: boolean;
   policy: Policy;
   garages: Garage[];
   garagesLoading: boolean;
@@ -71,6 +74,9 @@ interface ClaimWizardProps {
   busy: boolean;
   uploadProgress: number;
   onChangeLanguage: (lang: LanguageCode) => void;
+  onChangeSpeechLanguage: (lang: LanguageCode) => void;
+  onChangeTranscriptConfirmed: (confirmed: boolean) => void;
+  onVoiceUsed: () => void;
   onStepChange: (nextStep: number) => void;
   onSelectClaimType: (type: ClaimType) => void;
   onChangeIncidentDate: (v: string) => void;
@@ -111,6 +117,9 @@ export function ClaimWizard(props: ClaimWizardProps) {
   const {
     step,
     language,
+    speechLanguage,
+    transcriptConfirmed,
+    usedVoiceInput,
     policy,
     garages,
     garagesLoading,
@@ -129,6 +138,9 @@ export function ClaimWizard(props: ClaimWizardProps) {
     busy,
     uploadProgress,
     onChangeLanguage,
+    onChangeSpeechLanguage,
+    onChangeTranscriptConfirmed,
+    onVoiceUsed,
     onStepChange,
     onSelectClaimType,
     onChangeIncidentDate,
@@ -396,10 +408,16 @@ export function ClaimWizard(props: ClaimWizardProps) {
                   <label htmlFor="incident-description">{t.describeLabel}</label>
                   <VoiceTranscriptInput
                     id="incident-description"
-                    language={language}
+                    uiLanguage={language}
+                    speechLanguage={speechLanguage}
                     t={t}
                     value={description}
+                    confirmed={transcriptConfirmed}
+                    usedVoiceInput={usedVoiceInput}
                     placeholder={selectedClaimTypeMeta.placeholder}
+                    onChangeSpeechLanguage={onChangeSpeechLanguage}
+                    onChangeConfirmed={onChangeTranscriptConfirmed}
+                    onVoiceUsed={onVoiceUsed}
                     onChange={onChangeDescription}
                   />
                 </div>

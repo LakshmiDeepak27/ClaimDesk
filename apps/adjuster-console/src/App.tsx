@@ -8,13 +8,17 @@ import {
   retryClaimTranslation,
   updateClaimStatus,
   updateOfficerEstimate,
+  validateClaimDocument,
+  validateClaimPhoto,
   type ClaimDetailResponse,
   type DocType,
   type EstimateItem,
+  type EvidenceValidationStatus,
   type NoteVisibility,
   type PartType,
   type QueueClaim,
 } from "./api";
+import { EvidenceReviewSection } from "./components/EvidenceReviewSection";
 import { PhotoInspectionModal } from "./components/PhotoInspectionModal";
 
 const STATUSES = [
@@ -52,15 +56,6 @@ const CONSEQUENTIAL_STATUSES = new Set([
 ]);
 
 const CLOSED_STATUSES = new Set(["APPROVED", "FAST_TRACK_APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"]);
-
-const ALL_DOC_TYPES: DocType[] = [
-  "RC",
-  "DRIVING_LICENCE",
-  "REPAIR_ESTIMATE",
-  "PHOTOS",
-  "FIR",
-  "BOTH_KEYS",
-];
 
 const PART_TYPES: PartType[] = ["metal", "plastic", "glass", "rubber", "labour"];
 
@@ -133,9 +128,6 @@ export default function App() {
   const [nextStatus, setNextStatus] = useState("");
   const [statusReason, setStatusReason] = useState("");
   const [statusCustomerMsg, setStatusCustomerMsg] = useState("");
-  const [showDocRequester, setShowDocRequester] = useState(false);
-  const [requestedDocs, setRequestedDocs] = useState<DocType[]>([]);
-  const [docRequestNote, setDocRequestNote] = useState("");
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
 
   // Notes state (strictly separated)
@@ -192,8 +184,6 @@ export default function App() {
         if (!live) return;
         setDetail(d);
         setNextStatus(d.claim?.status ?? "SUBMITTED");
-        setRequestedDocs(d.missing_documents ?? []);
-        setShowDocRequester(false);
         setEditingEstimateId(null);
         setEstItem("");
         setEstAmount("");
@@ -257,8 +247,6 @@ export default function App() {
       await updateClaimStatus(selected, payload);
       setStatusReason("");
       setStatusCustomerMsg("");
-      setDocRequestNote("");
-      setShowDocRequester(false);
       setFeedback(`Status updated to ${title(payload.status)}.`);
       setNotice(String(Date.now()));
       await loadQueue();
@@ -300,21 +288,62 @@ export default function App() {
     void performStatusMutation(payload);
   };
 
-  const handleRequestDocsSubmit = (e: FormEvent) => {
-    e.preventDefault();
+  const handleValidatePhoto = async (
+    photoId: number,
+    validationStatus: EvidenceValidationStatus,
+    reviewRemark?: string,
+  ) => {
     if (!selected || saving) return;
-    if (requestedDocs.length === 0 && !docRequestNote.trim()) {
-      setError("Select at least one document to request or write a clear request message.");
-      return;
+    setSaving(true);
+    setError("");
+    setFeedback("");
+    try {
+      await validateClaimPhoto(selected, photoId, {
+        validation_status: validationStatus,
+        review_remark: reviewRemark,
+      });
+      setFeedback(`Photo validation updated: ${title(validationStatus)}.`);
+      setNotice(String(Date.now()));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
     }
-    const summaryDocs = requestedDocs.map((d) => title(d)).join(", ");
-    const customerMsg =
-      docRequestNote.trim() || `Please upload the remaining documents: ${summaryDocs}`;
-    void performStatusMutation({
+  };
+
+  const handleValidateDocument = async (
+    docId: number,
+    validationStatus: EvidenceValidationStatus,
+    reviewRemark?: string,
+  ) => {
+    if (!selected || saving) return;
+    setSaving(true);
+    setError("");
+    setFeedback("");
+    try {
+      await validateClaimDocument(selected, docId, {
+        validation_status: validationStatus,
+        review_remark: reviewRemark,
+      });
+      setFeedback(`Document validation updated: ${title(validationStatus)}.`);
+      setNotice(String(Date.now()));
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleEvidenceDocumentRequest = async (payload: {
+    requested_documents: DocType[];
+    customer_message: string;
+    internal_remark: string;
+  }) => {
+    await performStatusMutation({
       status: "DOCS_PENDING",
-      note: `Requested documents from customer: ${summaryDocs || customerMsg}`,
-      customer_message: customerMsg,
-      requested_documents: requestedDocs,
+      note: payload.internal_remark,
+      customer_message: payload.customer_message,
+      requested_documents: payload.requested_documents,
     });
   };
 
@@ -448,7 +477,7 @@ export default function App() {
     try {
       const result = await retryClaimTranslation(selected);
       setNotice(String(Date.now()));
-      if (result.translation_status === "COMPLETED") {
+      if (result.translation_status === "SUCCESS") {
         setFeedback("English translation updated.");
       } else {
         setError(String(result.translation_error || "Translation could not be completed."));
@@ -470,11 +499,6 @@ export default function App() {
   );
   const internalNotes = (detail?.notes ?? []).filter((n) => n.visibility !== "customer");
   const customerMessages = (detail?.notes ?? []).filter((n) => n.visibility === "customer");
-  const presentDocSet = new Set((detail?.documents ?? []).map((d) => d.doc_type));
-  if ((detail?.photos?.length ?? 0) > 0) presentDocSet.add("PHOTOS");
-  const checklistDocs = Array.from(
-    new Set([...(detail?.required_documents ?? []), ...(detail?.documents ?? []).map((d) => d.doc_type)]),
-  );
 
   return (
     <div className="ops-app">
@@ -809,11 +833,15 @@ export default function App() {
                     <div className="workflow-cta-group">
                       <button
                         type="button"
-                        className={`ops-action-pill ${showDocRequester ? "is-active" : ""}`}
-                        onClick={() => setShowDocRequester((v) => !v)}
+                        className="ops-action-pill"
+                        onClick={() =>
+                          document
+                            .getElementById("evidence-review-section")
+                            ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                        }
                         disabled={saving}
                       >
-                        Request documents
+                        Review &amp; request evidence
                       </button>
                       <button
                         type="button"
@@ -838,53 +866,6 @@ export default function App() {
                       </button>
                     </div>
                   </div>
-
-                  {showDocRequester && (
-                    <form className="doc-request-drawer" onSubmit={handleRequestDocsSubmit}>
-                      <small>Select missing or unclear documents to request from customer:</small>
-                      <div className="doc-check-grid">
-                        {ALL_DOC_TYPES.map((doc) => {
-                          const checked = requestedDocs.includes(doc);
-                          const isAlreadyOnFile = presentDocSet.has(doc);
-                          return (
-                            <label key={doc} className={`doc-check-pill ${checked ? "is-selected" : ""}`}>
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={(ev) =>
-                                  setRequestedDocs((prev) =>
-                                    ev.target.checked
-                                      ? [...prev, doc]
-                                      : prev.filter((item) => item !== doc),
-                                  )
-                                }
-                              />
-                              <span>{title(doc)}</span>
-                              {!isAlreadyOnFile && <em className="missing-tag">Missing</em>}
-                            </label>
-                          );
-                        })}
-                      </div>
-                      <input
-                        type="text"
-                        value={docRequestNote}
-                        onChange={(e) => setDocRequestNote(e.target.value)}
-                        placeholder="Customer-visible instructions (optional; defaults to selected documents)"
-                      />
-                      <div className="doc-request-actions">
-                        <button type="submit" className="ops-primary" disabled={saving}>
-                          {saving ? "Sending…" : "Send document request (Docs Pending)"}
-                        </button>
-                        <button
-                          type="button"
-                          className="ops-mini-btn"
-                          onClick={() => setShowDocRequester(false)}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </form>
-                  )}
                 </section>
 
                 {/* Overview & Side-by-Side Translation */}
@@ -950,13 +931,28 @@ export default function App() {
                         <div className="bilingual-grid">
                           <div className="bilingual-box is-english">
                             <small>English translation (Officer review copy)</small>
-                            {c.translation_status === "COMPLETED" && c.english_translation ? (
-                              <p className="translated-text">{c.english_translation}</p>
+                            {c.translation_status === "SUCCESS" && c.english_translation ? (
+                              <>
+                                <p className="translated-text">{c.english_translation}</p>
+                                {c.translation_warning && (
+                                  <div className="translation-warn-box" role="alert">
+                                    <strong>Check numbers against original</strong>
+                                    <span>{c.translation_warning}</span>
+                                  </div>
+                                )}
+                              </>
+                            ) : c.translation_status === "PENDING" ? (
+                              <div className="translation-warn-box" role="status">
+                                <strong>Translation queued (PENDING)</strong>
+                                <span>
+                                  Background translation job is running. Refresh shortly or review the original statement.
+                                </span>
+                              </div>
                             ) : (
                               <div className="translation-warn-box" role="status">
                                 <strong>
-                                  {c.translation_status === "UNCONFIGURED"
-                                    ? "Translation provider not configured"
+                                  {c.translation_status === "UNAVAILABLE"
+                                    ? "Translation unavailable (not approved or unconfigured)"
                                     : "Translation failed"}
                                 </strong>
                                 <span>
@@ -1088,44 +1084,20 @@ export default function App() {
                   </div>
                 </section>
 
-                {/* Evidence Checklist & Zoom/Fullscreen Photo Gallery */}
-                <section className="detail-card">
-                  <div className="card-title">
-                    <h2>Evidence checklist &amp; damage photos</h2>
-                    <span>
-                      {detail.documents.length} docs · {detail.photos.length} photos
-                    </span>
-                  </div>
-
-                  <div className="evidence-checklist-grid">
-                    {checklistDocs.map((doc) => {
-                      const ok = presentDocSet.has(doc);
-                      return (
-                        <span key={doc} className={`doc-check-status ${ok ? "is-present" : "is-missing"}`}>
-                          {ok ? "✓" : "○"} {title(doc)}
-                        </span>
-                      );
-                    })}
-                  </div>
-
-                  {detail.photos.length > 0 ? (
-                    <div className="ops-photo-grid">
-                      {detail.photos.map((p, idx) => (
-                        <button
-                          type="button"
-                          className="ops-photo-btn"
-                          key={p.id}
-                          onClick={() => setPhotoModalIndex(idx)}
-                        >
-                          <img src={p.url} alt={`Vehicle damage (${p.file_name})`} />
-                          <span>{p.file_name}</span>
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="subtle">No damage photos uploaded yet.</p>
-                  )}
-                </section>
+                <div id="evidence-review-section" className="evidence-review-span">
+                  <EvidenceReviewSection
+                    claimId={c.claim_id}
+                    photos={detail.photos}
+                    documents={detail.documents}
+                    requiredDocuments={detail.required_documents}
+                    missingDocuments={detail.missing_documents}
+                    saving={saving}
+                    onInspectPhoto={(idx) => setPhotoModalIndex(idx)}
+                    onValidatePhoto={handleValidatePhoto}
+                    onValidateDocument={handleValidateDocument}
+                    onSubmitDocumentRequest={handleEvidenceDocumentRequest}
+                  />
+                </div>
 
                 {/* Officer Repair Estimate Entry / Update & Audit */}
                 <section className="detail-card">
@@ -1470,6 +1442,8 @@ export default function App() {
         <PhotoInspectionModal
           photos={detail.photos}
           initialIndex={photoModalIndex}
+          saving={saving}
+          onValidatePhoto={(photoId, st) => void handleValidatePhoto(photoId, st)}
           onClose={() => setPhotoModalIndex(null)}
         />
       )}

@@ -5,12 +5,15 @@ import { istNow } from "./time.js";
 export const SUPPORTED_LANGUAGES = ["en", "hi", "te", "kn"] as const;
 export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
 
+export const MAX_TRANSLATION_INPUT_CHARS = 500;
+export const MAX_TRANSLATION_OUTPUT_CHARS = 1500;
+
 export type TranslationStatus =
   | "NOT_NEEDED"
   | "PENDING"
-  | "COMPLETED"
+  | "SUCCESS"
   | "FAILED"
-  | "UNCONFIGURED";
+  | "UNAVAILABLE";
 
 export interface TranslationOutcome {
   source_language: SupportedLanguage;
@@ -18,6 +21,21 @@ export interface TranslationOutcome {
   english_translation: string | null;
   translation_status: TranslationStatus;
   translation_error: string | null;
+  translation_warning: string | null;
+  translated_at: string | null;
+  translation_provider: string | null;
+  cached: boolean;
+}
+
+export interface AnyTranslationOutcome {
+  source_language: string;
+  detected_language: string;
+  detected_label: string;
+  original_description: string;
+  english_translation: string | null;
+  translation_status: TranslationStatus;
+  translation_error: string | null;
+  translation_warning: string | null;
   translated_at: string | null;
   translation_provider: string | null;
   cached: boolean;
@@ -63,19 +81,6 @@ export function getAuthorizedTranslationConfig(): TranslationProviderConfig | nu
   };
 }
 
-export interface AnyTranslationOutcome {
-  source_language: string;
-  detected_language: string;
-  detected_label: string;
-  original_description: string;
-  english_translation: string | null;
-  translation_status: TranslationStatus;
-  translation_error: string | null;
-  translated_at: string | null;
-  translation_provider: string | null;
-  cached: boolean;
-}
-
 export function detectScriptLanguage(text: string): { code: string; label: string } {
   if (/[\u0C00-\u0C7F]/.test(text)) return { code: "te", label: "Telugu" };
   if (/[\u0900-\u097F]/.test(text)) return { code: "hi", label: "Hindi" };
@@ -92,6 +97,46 @@ export function detectScriptLanguage(text: string): { code: string; label: strin
   }
   if (/[^\x00-\x7F]/.test(text)) return { code: "auto", label: "Non-English" };
   return { code: "en", label: "English" };
+}
+
+function normalizeUnicodeDigits(input: string): string {
+  return input
+    .replace(/[\u0966-\u096F]/g, (c) => String(c.charCodeAt(0) - 0x0966))
+    .replace(/[\u0C66-\u0C6F]/g, (c) => String(c.charCodeAt(0) - 0x0C66))
+    .replace(/[\u0CE6-\u0CEF]/g, (c) => String(c.charCodeAt(0) - 0x0CE6))
+    .replace(/[\u0BE6-\u0BEF]/g, (c) => String(c.charCodeAt(0) - 0x0BE6));
+}
+
+export function extractNormalizedNumbers(text: string): string[] {
+  const norm = normalizeUnicodeDigits(text).replace(/(\d),(\d)/g, "$1$2");
+  return norm.match(/\d+(?:\.\d+)?/g) ?? [];
+}
+
+export function detectNumericDiscrepancy(originalText: string, translatedText: string): string | null {
+  const origNums = extractNormalizedNumbers(originalText);
+  if (origNums.length === 0) return null;
+  const transSet = new Set(extractNormalizedNumbers(translatedText));
+  const missing = origNums.filter((n) => !transSet.has(n));
+  if (missing.length > 0) {
+    return `Numeric discrepancy flagged: original number(s) [${missing.join(", ")}] missing or altered in translation — verify against original statement.`;
+  }
+  return null;
+}
+
+function validateAndSanitizeTranslation(rawOutput: string): { ok: true; text: string } | { ok: false; error: string } {
+  const stripped = rawOutput
+    .replace(/<\/?untrusted_transcript>/gi, "")
+    .trim();
+  if (!stripped) {
+    return { ok: false, error: "Translation provider returned an empty response." };
+  }
+  if (stripped.length > MAX_TRANSLATION_OUTPUT_CHARS) {
+    return {
+      ok: false,
+      error: `Translation output exceeded maximum safe length (${MAX_TRANSLATION_OUTPUT_CHARS} chars).`,
+    };
+  }
+  return { ok: true, text: stripped };
 }
 
 export function computeTranslationHash(lang: string, text: string): string {
@@ -117,28 +162,118 @@ const LANG_NAMES: Record<string, string> = {
   auto: "the detected source language",
 };
 
+/**
+ * Synchronous planning step used on claim submission (POST /api/claims).
+ * Claim creation NEVER awaits an external HTTP translation call.
+ */
+export function planClaimTranslation(
+  db: DatabaseSync,
+  sourceLanguage: SupportedLanguage,
+  text: string,
+  overrideConfig?: TranslationProviderConfig | null,
+): TranslationOutcome & { needsAsyncJob: boolean; effectiveLanguage: string } {
+  const capped = text.trim().slice(0, MAX_TRANSLATION_INPUT_CHARS);
+  const script = detectScriptLanguage(capped);
+  const needsScriptTranslation = script.code !== "en";
+
+  if ((sourceLanguage === "en" && !needsScriptTranslation) || capped.length === 0) {
+    return {
+      source_language: "en",
+      effectiveLanguage: "en",
+      original_description: capped,
+      english_translation: capped,
+      translation_status: "NOT_NEEDED",
+      translation_error: null,
+      translation_warning: null,
+      translated_at: null,
+      translation_provider: null,
+      cached: false,
+      needsAsyncJob: false,
+    };
+  }
+
+  const effectiveLang = needsScriptTranslation ? script.code : sourceLanguage;
+  const hash = computeTranslationHash(effectiveLang, capped);
+  const cachedRow = db
+    .prepare(
+      "SELECT english_text, provider, created_at FROM translation_cache WHERE source_hash = ? AND source_language = ? AND source_text = ?",
+    )
+    .get(hash, effectiveLang, capped) as
+    | { english_text: string; provider: string; created_at: string }
+    | undefined;
+
+  if (cachedRow) {
+    const warning = detectNumericDiscrepancy(capped, cachedRow.english_text);
+    return {
+      source_language: sourceLanguage,
+      effectiveLanguage: effectiveLang,
+      original_description: capped,
+      english_translation: cachedRow.english_text,
+      translation_status: "SUCCESS",
+      translation_error: null,
+      translation_warning: warning,
+      translated_at: cachedRow.created_at,
+      translation_provider: cachedRow.provider,
+      cached: true,
+      needsAsyncJob: false,
+    };
+  }
+
+  const config = overrideConfig === undefined ? getAuthorizedTranslationConfig() : overrideConfig;
+  if (!config) {
+    return {
+      source_language: sourceLanguage,
+      effectiveLanguage: effectiveLang,
+      original_description: capped,
+      english_translation: null,
+      translation_status: "UNAVAILABLE",
+      translation_error:
+        "Server runtime translation is disabled or unconfigured (PO approval and key required).",
+      translation_warning: null,
+      translated_at: null,
+      translation_provider: null,
+      cached: false,
+      needsAsyncJob: false,
+    };
+  }
+
+  return {
+    source_language: sourceLanguage,
+    effectiveLanguage: effectiveLang,
+    original_description: capped,
+    english_translation: null,
+    translation_status: "PENDING",
+    translation_error: null,
+    translation_warning: null,
+    translated_at: null,
+    translation_provider: config.providerName,
+    cached: false,
+    needsAsyncJob: true,
+  };
+}
+
 async function runAuthorizedTranslation(
   db: DatabaseSync,
   cacheLang: string,
   sourceLabel: string,
-  cleanText: string,
+  rawText: string,
   overrideConfig?: TranslationProviderConfig | null,
   force = false,
 ): Promise<{
   english_translation: string | null;
   translation_status: TranslationStatus;
   translation_error: string | null;
+  translation_warning: string | null;
   translated_at: string | null;
   translation_provider: string | null;
   cached: boolean;
 }> {
+  const cleanText = rawText.trim().slice(0, MAX_TRANSLATION_INPUT_CHARS);
   const hash = computeTranslationHash(cacheLang, cleanText);
   if (force) {
-    db.prepare("DELETE FROM translation_cache WHERE source_hash = ? AND source_language = ? AND source_text = ?").run(
-      hash,
-      cacheLang,
-      cleanText,
-    );
+    db.prepare(
+      "DELETE FROM translation_cache WHERE source_hash = ? AND source_language = ? AND source_text = ?",
+    ).run(hash, cacheLang, cleanText);
   }
   const cachedRow = db
     .prepare(
@@ -151,8 +286,9 @@ async function runAuthorizedTranslation(
   if (cachedRow) {
     return {
       english_translation: cachedRow.english_text,
-      translation_status: "COMPLETED",
+      translation_status: "SUCCESS",
       translation_error: null,
+      translation_warning: detectNumericDiscrepancy(cleanText, cachedRow.english_text),
       translated_at: cachedRow.created_at,
       translation_provider: cachedRow.provider,
       cached: true,
@@ -163,9 +299,10 @@ async function runAuthorizedTranslation(
   if (!config) {
     return {
       english_translation: null,
-      translation_status: "UNCONFIGURED",
+      translation_status: "UNAVAILABLE",
       translation_error:
-        "Runtime translation is not configured on the server (PO-authorized provider key required).",
+        "Server runtime translation is disabled or unconfigured (PO approval and key required).",
+      translation_warning: null,
       translated_at: null,
       translation_provider: null,
       cached: false,
@@ -205,6 +342,7 @@ async function runAuthorizedTranslation(
         english_translation: null,
         translation_status: "FAILED",
         translation_error: `Translation provider returned HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 120)}` : ""}`,
+        translation_warning: null,
         translated_at: null,
         translation_provider: config.providerName,
         cached: false,
@@ -214,18 +352,22 @@ async function runAuthorizedTranslation(
     const payload = (await response.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
-    const translated = payload?.choices?.[0]?.message?.content?.trim() ?? "";
-    if (!translated) {
+    const rawTranslated = payload?.choices?.[0]?.message?.content ?? "";
+    const validated = validateAndSanitizeTranslation(rawTranslated);
+    if (!validated.ok) {
       return {
         english_translation: null,
         translation_status: "FAILED",
-        translation_error: "Translation provider returned an empty response.",
+        translation_error: validated.error,
+        translation_warning: null,
         translated_at: null,
         translation_provider: config.providerName,
         cached: false,
       };
     }
 
+    const translated = validated.text;
+    const warning = detectNumericDiscrepancy(cleanText, translated);
     const now = istNow();
     db.prepare(
       `INSERT OR REPLACE INTO translation_cache (source_hash, source_language, source_text, english_text, provider, created_at)
@@ -234,8 +376,9 @@ async function runAuthorizedTranslation(
 
     return {
       english_translation: translated,
-      translation_status: "COMPLETED",
+      translation_status: "SUCCESS",
       translation_error: null,
+      translation_warning: warning,
       translated_at: now,
       translation_provider: config.providerName,
       cached: false,
@@ -251,6 +394,7 @@ async function runAuthorizedTranslation(
       english_translation: null,
       translation_status: "FAILED",
       translation_error: msg,
+      translation_warning: null,
       translated_at: null,
       translation_provider: config.providerName,
       cached: false,
@@ -260,6 +404,82 @@ async function runAuthorizedTranslation(
   }
 }
 
+export async function processTranslationJob(
+  db: DatabaseSync,
+  claimId: string,
+  jobId: number,
+  overrideConfig?: TranslationProviderConfig | null,
+): Promise<TranslationOutcome | null> {
+  let job: { source_language: string; source_text: string } | undefined;
+  try {
+    job = db
+      .prepare("SELECT source_language, source_text FROM translation_jobs WHERE id = ? AND claim_id = ?")
+      .get(jobId, claimId) as { source_language: string; source_text: string } | undefined;
+  } catch {
+    return null;
+  }
+  if (!job) return null;
+
+  const outcome = await translateIncidentDescription(
+    db,
+    ((SUPPORTED_LANGUAGES as readonly string[]).includes(job.source_language)
+      ? job.source_language
+      : "en") as SupportedLanguage,
+    job.source_text,
+    overrideConfig,
+  );
+  const now = istNow();
+
+  try {
+    db.exec("BEGIN;");
+    db.prepare(
+      `UPDATE translation_jobs
+       SET status = ?, attempts = attempts + 1, error = ?, updated_at = ?, completed_at = ?
+       WHERE id = ?`,
+    ).run(
+      outcome.translation_status,
+      outcome.translation_error,
+      now,
+      outcome.translation_status === "SUCCESS" ? now : null,
+      jobId,
+    );
+    db.prepare(
+      `UPDATE claims
+       SET english_translation = ?, translation_status = ?, translation_error = ?, translation_warning = ?, translated_at = ?, translation_provider = ?
+       WHERE claim_id = ?`,
+    ).run(
+      outcome.english_translation,
+      outcome.translation_status,
+      outcome.translation_error,
+      outcome.translation_warning,
+      outcome.translated_at,
+      outcome.translation_provider,
+      claimId,
+    );
+    db.prepare(
+      "INSERT INTO audit_log (entity_type, entity_id, action, actor, payload_json, at) VALUES ('claim', ?, 'translation_job_finished', 'system', ?, ?)",
+    ).run(
+      claimId,
+      JSON.stringify({
+        job_id: jobId,
+        status: outcome.translation_status,
+        cached: outcome.cached,
+        warning: outcome.translation_warning ?? undefined,
+        error: outcome.translation_error ?? undefined,
+      }),
+      now,
+    );
+    db.exec("COMMIT;");
+  } catch {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // ignore if DB was closed/reset during shutdown
+    }
+  }
+  return outcome;
+}
+
 export async function translateAnyLanguageToEnglish(
   db: DatabaseSync,
   text: string,
@@ -267,7 +487,7 @@ export async function translateAnyLanguageToEnglish(
   overrideConfig?: TranslationProviderConfig | null,
   force = false,
 ): Promise<AnyTranslationOutcome> {
-  const cleanText = text.trim();
+  const cleanText = text.trim().slice(0, MAX_TRANSLATION_INPUT_CHARS);
   const script = detectScriptLanguage(cleanText);
   const rawHint = (sourceLanguageHint || "").trim().toLowerCase();
   const effectiveLang =
@@ -290,6 +510,7 @@ export async function translateAnyLanguageToEnglish(
       english_translation: "",
       translation_status: "NOT_NEEDED",
       translation_error: null,
+      translation_warning: null,
       translated_at: null,
       translation_provider: null,
       cached: false,
@@ -318,8 +539,9 @@ export async function translateIncidentDescription(
   sourceLanguage: SupportedLanguage,
   text: string,
   overrideConfig?: TranslationProviderConfig | null,
+  force = false,
 ): Promise<TranslationOutcome> {
-  const cleanText = text.trim();
+  const cleanText = text.trim().slice(0, MAX_TRANSLATION_INPUT_CHARS);
   const script = detectScriptLanguage(cleanText);
   const needsScriptTranslation = script.code !== "en";
 
@@ -330,6 +552,7 @@ export async function translateIncidentDescription(
       english_translation: cleanText,
       translation_status: "NOT_NEEDED",
       translation_error: null,
+      translation_warning: null,
       translated_at: null,
       translation_provider: null,
       cached: false,
@@ -344,6 +567,7 @@ export async function translateIncidentDescription(
     effectiveLabel,
     cleanText,
     overrideConfig,
+    force,
   );
   return {
     source_language: sourceLanguage,

@@ -1,17 +1,29 @@
 import { useEffect, useRef, useState } from "react";
-import type { ClaimPhoto } from "../api";
+import type { ClaimPhoto, EvidenceValidationStatus } from "../api";
 
 interface PhotoInspectionModalProps {
   photos: ClaimPhoto[];
   initialIndex: number;
+  saving?: boolean;
+  onValidatePhoto?: (photoId: number, status: EvidenceValidationStatus) => void;
   onClose: () => void;
 }
 
 const ZOOM_STEPS = [1, 1.5, 2, 2.5];
 
+const VALIDATION_OPTIONS: Array<{ value: EvidenceValidationStatus; label: string }> = [
+  { value: "valid", label: "Valid" },
+  { value: "unclear", label: "Unclear" },
+  { value: "duplicate", label: "Duplicate" },
+  { value: "irrelevant", label: "Irrelevant" },
+  { value: "needs_reupload", label: "Needs re-upload" },
+];
+
 export function PhotoInspectionModal({
   photos,
   initialIndex,
+  saving = false,
+  onValidatePhoto,
   onClose,
 }: PhotoInspectionModalProps) {
   const cardRef = useRef<HTMLDivElement>(null);
@@ -66,6 +78,11 @@ export function PhotoInspectionModal({
 
   if (!current) return null;
 
+  const sizeLabel =
+    current.size_bytes >= 1024 * 1024
+      ? `${(current.size_bytes / (1024 * 1024)).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(current.size_bytes / 1024))} KB`;
+
   return (
     <div className="ops-lightbox" role="presentation" onClick={onClose}>
       <div
@@ -80,7 +97,7 @@ export function PhotoInspectionModal({
           <div className="lightbox-file-meta">
             <strong>{current.file_name}</strong>
             <span>
-              {index + 1} / {photos.length} · Uploaded {current.uploaded_at}
+              {index + 1} / {photos.length} · {sizeLabel} · {current.mime_type} · Uploaded {current.uploaded_at}
             </span>
           </div>
 
@@ -142,27 +159,47 @@ export function PhotoInspectionModal({
           </div>
         </div>
 
-        {photos.length > 1 && (
-          <div className="ops-lightbox-footer">
-            <button
-              type="button"
-              className="ops-mini-btn"
-              disabled={index === 0}
-              onClick={() => setIndex((i) => Math.max(0, i - 1))}
-            >
-              ← Previous photo
-            </button>
-            <span className="subtle">Tip: Use ←/→ keys to step photos, +/- to zoom</span>
-            <button
-              type="button"
-              className="ops-mini-btn"
-              disabled={index >= photos.length - 1}
-              onClick={() => setIndex((i) => Math.min(photos.length - 1, i + 1))}
-            >
-              Next photo →
-            </button>
+        <div className="ops-lightbox-footer">
+          <div className="lightbox-step-group">
+            {photos.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  className="ops-mini-btn"
+                  disabled={index === 0}
+                  onClick={() => setIndex((i) => Math.max(0, i - 1))}
+                >
+                  ← Prev
+                </button>
+                <button
+                  type="button"
+                  className="ops-mini-btn"
+                  disabled={index >= photos.length - 1}
+                  onClick={() => setIndex((i) => Math.min(photos.length - 1, i + 1))}
+                >
+                  Next →
+                </button>
+              </>
+            )}
           </div>
-        )}
+
+          {onValidatePhoto && (
+            <div className="lightbox-validate-bar" role="group" aria-label="Mark photo validation state">
+              <span className="subtle">Validation:</span>
+              {VALIDATION_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  disabled={saving}
+                  className={`ev-val-pill ev-${opt.value} ${current.validation_status === opt.value ? "is-selected" : ""}`}
+                  onClick={() => onValidatePhoto(current.id, opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

@@ -7,6 +7,13 @@ export type DocType =
   | "FIR"
   | "BOTH_KEYS";
 export type NoteVisibility = "internal" | "customer";
+export type EvidenceValidationStatus =
+  | "pending"
+  | "valid"
+  | "unclear"
+  | "duplicate"
+  | "irrelevant"
+  | "needs_reupload";
 
 export interface QueueClaim {
   claim_id: string;
@@ -59,6 +66,24 @@ export interface ClaimPhoto {
   size_bytes: number;
   uploaded_at: string;
   url: string;
+  validation_status: EvidenceValidationStatus;
+  review_remark: string | null;
+  reviewed_at: string | null;
+  reviewed_by: string | null;
+}
+
+export interface ClaimDocument {
+  id: number;
+  doc_type: DocType;
+  file_name: string | null;
+  stored_path: string | null;
+  mime_type?: string | null;
+  size_bytes?: number | null;
+  uploaded_at: string | null;
+  validation_status: EvidenceValidationStatus;
+  review_remark: string | null;
+  reviewed_at: string | null;
+  reviewed_by: string | null;
 }
 
 export interface ClaimNote {
@@ -87,6 +112,7 @@ export interface ClaimDetailResponse {
     approved_amount_inr: number | null;
     reminders_sent: number | null;
     translation_error: string | null;
+    translation_warning?: string | null;
     translated_at: string | null;
     translation_provider: string | null;
     driver_had_valid_licence: boolean;
@@ -94,7 +120,7 @@ export interface ClaimDetailResponse {
     commercial_use: boolean;
   };
   estimate_items: EstimateItem[];
-  documents: Array<{ id: number; doc_type: DocType; file_name: string | null; uploaded_at: string }>;
+  documents: ClaimDocument[];
   required_documents: DocType[];
   missing_documents: DocType[];
   photos: ClaimPhoto[];
@@ -209,5 +235,29 @@ export function retryClaimTranslation(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ force: true }),
+  });
+}
+
+export function validateClaimPhoto(
+  claimId: string,
+  photoId: number,
+  payload: { validation_status: EvidenceValidationStatus; review_remark?: string },
+): Promise<{ photo: ClaimPhoto }> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/photos/${photoId}/validation`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function validateClaimDocument(
+  claimId: string,
+  docId: number,
+  payload: { validation_status: EvidenceValidationStatus; review_remark?: string },
+): Promise<{ document: ClaimDocument }> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/documents/${docId}/validation`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
 }

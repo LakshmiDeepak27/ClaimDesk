@@ -3224,6 +3224,51 @@ progress {
   flex-wrap: wrap;
 }
 
+.voice-lang-split-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.voice-split-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--navy-700);
+}
+
+.voice-speech-select {
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--navy-900);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.voice-consent-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid #dfd5fb;
+  background: #f8f5ff;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--navy-700);
+  cursor: pointer;
+}
+
+.voice-consent-box input {
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: #621eeb;
+}
+
 .customer-officer-messages {
   border-radius: 14px;
   border: 1px solid #dfd5fb;

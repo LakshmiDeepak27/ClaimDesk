@@ -74,6 +74,9 @@ export default function App() {
 
   // Wizard state
   const [step, setStep] = useState(1);
+  const [speechLanguage, setSpeechLanguage] = useState<LanguageCode>(() => loadSavedLanguage());
+  const [transcriptConfirmed, setTranscriptConfirmed] = useState(false);
+  const [usedVoiceInput, setUsedVoiceInput] = useState(false);
   const [claimType, setClaimType] = useState<ClaimType>("accident");
   const [incidentDate, setIncidentDate] = useState("");
   const [description, setDescription] = useState("");
@@ -322,6 +325,12 @@ export default function App() {
       if (!description.trim() && damagedAreas.length === 0) {
         return "Tap damaged areas on the car or add a short description to continue.";
       }
+      const hasNonAscii = /[^\x00-\x7F]/.test(description);
+      const needsTranscriptConfirmation =
+        description.trim().length > 0 && (speechLanguage !== "en" || hasNonAscii || usedVoiceInput);
+      if (needsTranscriptConfirmation && !transcriptConfirmed) {
+        return "Please review and confirm your incident statement before continuing.";
+      }
     }
     if (currentStep === 2) {
       if (!garageId) return "Choose a repair garage, or select \"I haven't chosen a garage yet\".";
@@ -440,7 +449,7 @@ export default function App() {
         claim_type: claimType,
         incident_date: incidentDate,
         description: baseStatement,
-        source_language: language,
+        source_language: speechLanguage,
         damaged_areas: areaLabels,
         garage_id: garageId && garageId !== "UNDECIDED" ? garageId : undefined,
         declarations: {
@@ -646,6 +655,9 @@ export default function App() {
         <ClaimWizard
           step={step}
           language={language}
+          speechLanguage={speechLanguage}
+          transcriptConfirmed={transcriptConfirmed}
+          usedVoiceInput={usedVoiceInput}
           policy={policy}
           garages={garages}
           garagesLoading={garagesLoading}
@@ -664,10 +676,19 @@ export default function App() {
           busy={submitBusy}
           uploadProgress={uploadProgress}
           onChangeLanguage={handleLanguageChange}
+          onChangeSpeechLanguage={(lang) => {
+            setSpeechLanguage(lang);
+            setTranscriptConfirmed(false);
+          }}
+          onChangeTranscriptConfirmed={setTranscriptConfirmed}
+          onVoiceUsed={() => setUsedVoiceInput(true)}
           onStepChange={handleWizardStepChange}
           onSelectClaimType={handleSelectClaimType}
           onChangeIncidentDate={setIncidentDate}
-          onChangeDescription={setDescription}
+          onChangeDescription={(next) => {
+            setDescription(next);
+            setTranscriptConfirmed(false);
+          }}
           onToggleDamagedArea={(zoneId) =>
             setDamagedAreas((prev) =>
               prev.includes(zoneId) ? prev.filter((z) => z !== zoneId) : [...prev, zoneId],

@@ -42,6 +42,15 @@ export const DOC_TYPES = [
   "BOTH_KEYS",
 ] as const;
 
+export const EVIDENCE_VALIDATION_STATES = [
+  "pending",
+  "valid",
+  "unclear",
+  "duplicate",
+  "irrelevant",
+  "needs_reupload",
+] as const;
+
 export const migrations: Migration[] = [
   {
     id: 1,
@@ -247,6 +256,46 @@ export const migrations: Migration[] = [
       SELECT source_hash, source_language, source_text, english_text, provider, created_at FROM translation_cache;
       DROP TABLE translation_cache;
       ALTER TABLE translation_cache_new RENAME TO translation_cache;
+    `,
+  },
+  {
+    id: 6,
+    label: "add officer evidence validation metadata to claim_photos and claim_documents",
+    sql: `
+      ALTER TABLE claim_photos ADD COLUMN validation_status TEXT NOT NULL DEFAULT 'pending';
+      ALTER TABLE claim_photos ADD COLUMN review_remark TEXT;
+      ALTER TABLE claim_photos ADD COLUMN reviewed_at TEXT;
+      ALTER TABLE claim_photos ADD COLUMN reviewed_by TEXT;
+
+      ALTER TABLE claim_documents ADD COLUMN validation_status TEXT NOT NULL DEFAULT 'pending';
+      ALTER TABLE claim_documents ADD COLUMN review_remark TEXT;
+      ALTER TABLE claim_documents ADD COLUMN reviewed_at TEXT;
+      ALTER TABLE claim_documents ADD COLUMN reviewed_by TEXT;
+    `,
+  },
+  {
+    id: 7,
+    label: "add translation_jobs table, translation_warning column, and standardize translation states",
+    sql: `
+      ALTER TABLE claims ADD COLUMN translation_warning TEXT;
+
+      UPDATE claims SET translation_status = 'SUCCESS' WHERE translation_status = 'COMPLETED';
+      UPDATE claims SET translation_status = 'UNAVAILABLE' WHERE translation_status = 'UNCONFIGURED';
+
+      CREATE TABLE IF NOT EXISTS translation_jobs (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        claim_id        TEXT NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE,
+        source_language TEXT NOT NULL,
+        source_text     TEXT NOT NULL,
+        status          TEXT NOT NULL CHECK (status IN ('NOT_NEEDED','PENDING','SUCCESS','FAILED','UNAVAILABLE')),
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        error           TEXT,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        completed_at    TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_translation_jobs_claim ON translation_jobs(claim_id);
+      CREATE INDEX IF NOT EXISTS idx_translation_jobs_status ON translation_jobs(status);
     `,
   },
 ];
