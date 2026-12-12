@@ -6,26 +6,16 @@ import { migrations } from "./schema.js";
 import { seedIfEmpty } from "./seed.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-
-// Persistent store lives in <repo>/data — gitignored, survives restarts.
 const dataDir = join(here, "..", "..", "..", "data");
-mkdirSync(dataDir, { recursive: true });
 
-export const db = new DatabaseSync(join(dataDir, "claimora.db"));
-
-db.exec("PRAGMA journal_mode = WAL;");
-db.exec("PRAGMA foreign_keys = ON;");
-
-// Migrations ledger (Level 1 infrastructure table).
-db.exec(`
-  CREATE TABLE IF NOT EXISTS schema_migrations (
-    id          INTEGER PRIMARY KEY,
-    label       TEXT NOT NULL,
-    applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-`);
-
-export function migrate(target: DatabaseSync = db): void {
+export function migrate(target: DatabaseSync): void {
+  target.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id          INTEGER PRIMARY KEY,
+      label       TEXT NOT NULL,
+      applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
   const applied = new Set(
     (target.prepare("SELECT id FROM schema_migrations").all() as { id: number }[]).map(
       (row) => row.id,
@@ -47,5 +37,16 @@ export function migrate(target: DatabaseSync = db): void {
   }
 }
 
-migrate();
-seedIfEmpty(db);
+let cachedDb: DatabaseSync | null = null;
+
+export function getDb(): DatabaseSync {
+  if (cachedDb) return cachedDb;
+  mkdirSync(dataDir, { recursive: true });
+  const instance = new DatabaseSync(join(dataDir, "claimora.db"));
+  instance.exec("PRAGMA journal_mode = WAL;");
+  instance.exec("PRAGMA foreign_keys = ON;");
+  migrate(instance);
+  seedIfEmpty(instance);
+  cachedDb = instance;
+  return instance;
+}

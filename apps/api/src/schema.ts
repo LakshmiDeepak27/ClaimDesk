@@ -134,9 +134,10 @@ export const migrations: Migration[] = [
         to_status   TEXT NOT NULL,
         actor       TEXT NOT NULL,
         note        TEXT,
-        changed_at  TEXT NOT NULL,
-        UNIQUE (claim_id, to_status, actor, changed_at)
+        changed_at  TEXT NOT NULL
       );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_history_seed
+        ON claim_status_history(claim_id, actor) WHERE actor = 'seed';
 
       CREATE TABLE IF NOT EXISTS audit_log (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -148,6 +149,104 @@ export const migrations: Migration[] = [
         at           TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id);
+    `,
+  },
+  {
+    id: 2,
+    label: "allow multiple same-second status history entries per claim",
+    sql: `
+      CREATE TABLE IF NOT EXISTS claim_status_history_v2 (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        claim_id    TEXT NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE,
+        from_status TEXT,
+        to_status   TEXT NOT NULL,
+        actor       TEXT NOT NULL,
+        note        TEXT,
+        changed_at  TEXT NOT NULL
+      );
+      INSERT INTO claim_status_history_v2 (id, claim_id, from_status, to_status, actor, note, changed_at)
+      SELECT id, claim_id, from_status, to_status, actor, note, changed_at FROM claim_status_history;
+      DROP TABLE claim_status_history;
+      ALTER TABLE claim_status_history_v2 RENAME TO claim_status_history;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_history_seed
+        ON claim_status_history(claim_id, actor) WHERE actor = 'seed';
+    `,
+  },
+  {
+    id: 3,
+    label: "add claim_notes table and backfill internal notes",
+    sql: `
+      CREATE TABLE IF NOT EXISTS claim_notes (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        claim_id   TEXT NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE,
+        note       TEXT NOT NULL,
+        author     TEXT NOT NULL DEFAULT 'officer',
+        visibility TEXT NOT NULL DEFAULT 'internal' CHECK (visibility IN ('internal','customer')),
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_claim_notes_claim ON claim_notes(claim_id);
+
+      INSERT INTO claim_notes (claim_id, note, author, visibility, created_at)
+      SELECT entity_id, json_extract(payload_json, '$.note'), actor, 'internal', at
+      FROM audit_log
+      WHERE entity_type = 'claim'
+        AND action = 'internal_note'
+        AND json_extract(payload_json, '$.note') IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM claim_notes cn
+          WHERE cn.claim_id = audit_log.entity_id
+            AND cn.created_at = audit_log.at
+            AND cn.note = json_extract(audit_log.payload_json, '$.note')
+        );
+    `,
+  },
+  {
+    id: 4,
+    label: "add multilingual source/translation fields and translation_cache",
+    sql: `
+      ALTER TABLE claims ADD COLUMN source_language TEXT NOT NULL DEFAULT 'en';
+      ALTER TABLE claims ADD COLUMN original_description TEXT;
+      ALTER TABLE claims ADD COLUMN english_translation TEXT;
+      ALTER TABLE claims ADD COLUMN translation_status TEXT NOT NULL DEFAULT 'NOT_NEEDED';
+      ALTER TABLE claims ADD COLUMN translation_error TEXT;
+      ALTER TABLE claims ADD COLUMN translated_at TEXT;
+      ALTER TABLE claims ADD COLUMN translation_provider TEXT;
+      ALTER TABLE claims ADD COLUMN damaged_areas_json TEXT;
+
+      UPDATE claims
+      SET original_description = description,
+          english_translation = description,
+          translation_status = 'NOT_NEEDED'
+      WHERE original_description IS NULL;
+
+      CREATE TABLE IF NOT EXISTS translation_cache (
+        source_hash     TEXT PRIMARY KEY,
+        source_language TEXT NOT NULL CHECK (source_language IN ('en','hi','te','kn')),
+        source_text     TEXT NOT NULL,
+        english_text    TEXT NOT NULL,
+        provider        TEXT NOT NULL,
+        created_at      TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    id: 5,
+    label: "add customer_message history column and support any-language cache keys",
+    sql: `
+      ALTER TABLE claim_status_history ADD COLUMN customer_message TEXT;
+
+      CREATE TABLE IF NOT EXISTS translation_cache_new (
+        source_hash     TEXT PRIMARY KEY,
+        source_language TEXT NOT NULL,
+        source_text     TEXT NOT NULL,
+        english_text    TEXT NOT NULL,
+        provider        TEXT NOT NULL,
+        created_at      TEXT NOT NULL
+      );
+      INSERT OR IGNORE INTO translation_cache_new (source_hash, source_language, source_text, english_text, provider, created_at)
+      SELECT source_hash, source_language, source_text, english_text, provider, created_at FROM translation_cache;
+      DROP TABLE translation_cache;
+      ALTER TABLE translation_cache_new RENAME TO translation_cache;
     `,
   },
 ];

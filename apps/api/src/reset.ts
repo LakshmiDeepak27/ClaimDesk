@@ -9,7 +9,9 @@ import { migrations } from "./schema.js";
 import { seedAll, type SeedCounts } from "./seed.js";
 
 const BUSINESS_TABLES = [
+  "translation_cache",
   "audit_log",
+  "claim_notes",
   "claim_status_history",
   "claim_documents",
   "claim_photos",
@@ -19,8 +21,10 @@ const BUSINESS_TABLES = [
   "policies",
 ] as const;
 
-export function resetDatabase(db: DatabaseSync): SeedCounts {
-  const evidenceDir = resolve(import.meta.dirname, "..", "..", "..", "data", "evidence");
+export function resetDatabase(
+  db: DatabaseSync,
+  evidenceDir = resolve(import.meta.dirname, "..", "..", "..", "data", "evidence"),
+): SeedCounts {
   const generatedFiles = (db.prepare("SELECT stored_path FROM claim_photos").all() as { stored_path: string }[])
     .map((row) => resolve(evidenceDir, basename(row.stored_path)))
     .filter((path) => path.startsWith(evidenceDir + "/") || path.startsWith(evidenceDir + "\\"));

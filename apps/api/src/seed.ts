@@ -86,8 +86,9 @@ export function seedAll(db: DatabaseSync): SeedCounts {
       claim_id, policy_no, garage_id, claim_type, incident_date, reported_at,
       description, driver_had_valid_licence, alcohol_involved, commercial_use,
       cause, status, status_updated_at, reminders_sent, last_reminder_at,
-      approved_amount_inr, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      approved_amount_inr, created_at,
+      source_language, original_description, english_translation, translation_status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'en', ?, ?, 'NOT_NEEDED')`);
 
   const insEstimate = db.prepare(`
     INSERT OR IGNORE INTO claim_estimate_items (claim_id, item, part_type, amount_inr)
@@ -127,6 +128,8 @@ export function seedAll(db: DatabaseSync): SeedCounts {
       c.reminders_sent, c.last_reminder_at, c.approved_amount_inr ?? null,
       // created_at mirrors reported_at for seed claims (deterministic re-seeds)
       c.reported_at,
+      c.description,
+      c.description,
     );
     for (const e of c.estimate) {
       insEstimate.run(c.claim_id, e.item, e.part_type, e.amount_inr);

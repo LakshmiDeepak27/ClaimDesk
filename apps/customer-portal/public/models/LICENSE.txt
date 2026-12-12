@@ -1,0 +1,6 @@
+Asset: compact-suv.glb
+Source: Innerscene 3D Parts Library — "Generic compact SUV" (generic-compact-suv-9f157ee5)
+URL: https://www.innerscene.com/tools/library/3d-parts/generic-compact-suv-9f157ee5
+Author: Innerscene Corp (https://www.innerscene.com/)
+License: CC0 1.0 Universal (Public Domain) — https://creativecommons.org/publicdomain/zero/1.0/
+Local modifications: Pearl-white metallic clearcoat body paint and dark smoked panoramic roof material adjustment (permitted under CC0 1.0).

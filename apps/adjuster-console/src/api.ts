@@ -1,0 +1,213 @@
+export type PartType = "metal" | "plastic" | "glass" | "rubber" | "labour";
+export type DocType =
+  | "RC"
+  | "DRIVING_LICENCE"
+  | "REPAIR_ESTIMATE"
+  | "PHOTOS"
+  | "FIR"
+  | "BOTH_KEYS";
+export type NoteVisibility = "internal" | "customer";
+
+export interface QueueClaim {
+  claim_id: string;
+  policy_no: string;
+  garage_id: string | null;
+  garage_name: string | null;
+  garage_network: number | null;
+  claim_type: string;
+  incident_date: string;
+  reported_at: string;
+  description: string;
+  source_language: string;
+  original_description: string | null;
+  english_translation: string | null;
+  translation_status: string;
+  damaged_areas_json: string | null;
+  driver_had_valid_licence: number;
+  alcohol_involved: number;
+  commercial_use: number;
+  cause: string;
+  status: string;
+  status_updated_at: string;
+  created_at: string;
+  holder_first_name: string;
+  vehicle_make_model: string;
+  vehicle_reg_no: string;
+  photo_count: number;
+  document_count: number;
+  age_days: number;
+}
+
+export interface ClaimsQueueResponse {
+  claims: QueueClaim[];
+  count: number;
+  total: number;
+  status_counts: Record<string, number>;
+}
+
+export interface EstimateItem {
+  id: number;
+  item: string;
+  part_type: PartType;
+  amount_inr: number;
+}
+
+export interface ClaimPhoto {
+  id: number;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  uploaded_at: string;
+  url: string;
+}
+
+export interface ClaimNote {
+  id: number;
+  note: string;
+  author: string;
+  visibility: NoteVisibility;
+  created_at: string;
+}
+
+export interface ClaimDetailResponse {
+  claim: Omit<
+    QueueClaim,
+    "garage_network" | "driver_had_valid_licence" | "alcohol_involved" | "commercial_use"
+  > & {
+    policy_city: string;
+    vehicle_first_reg_date: string;
+    idv_inr: number;
+    start_date: string;
+    end_date: string;
+    zero_dep_addon: boolean;
+    ncb_percent: number;
+    base_od_premium_inr: number;
+    garage_city: string | null;
+    garage_network: boolean | null;
+    approved_amount_inr: number | null;
+    reminders_sent: number | null;
+    translation_error: string | null;
+    translated_at: string | null;
+    translation_provider: string | null;
+    driver_had_valid_licence: boolean;
+    alcohol_involved: boolean;
+    commercial_use: boolean;
+  };
+  estimate_items: EstimateItem[];
+  documents: Array<{ id: number; doc_type: DocType; file_name: string | null; uploaded_at: string }>;
+  required_documents: DocType[];
+  missing_documents: DocType[];
+  photos: ClaimPhoto[];
+  history: Array<{
+    from_status: string | null;
+    to_status: string;
+    actor: string;
+    note: string | null;
+    customer_message: string | null;
+    changed_at: string;
+  }>;
+  notes: ClaimNote[];
+  audit_trail: Array<{
+    id: number;
+    action: string;
+    actor: string;
+    payload: Record<string, unknown> | null;
+    at: string;
+  }>;
+}
+
+async function opsFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  headers.set("X-ClaimDesk-Role", "officer");
+  const response = await fetch(`/api${path}`, { ...init, headers });
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    throw new Error(
+      typeof body.error === "string" ? body.error : `Request failed (${response.status})`,
+    );
+  }
+  return body as T;
+}
+
+export function fetchClaimsQueue(params: {
+  search: string;
+  status: string;
+  type: string;
+  sort: string;
+}): Promise<ClaimsQueueResponse> {
+  const qs = new URLSearchParams(params);
+  return opsFetch<ClaimsQueueResponse>(`/claims?${qs}`);
+}
+
+export function fetchClaimDetail(claimId: string): Promise<ClaimDetailResponse> {
+  return opsFetch<ClaimDetailResponse>(`/claims/${encodeURIComponent(claimId)}`);
+}
+
+export function updateClaimStatus(
+  claimId: string,
+  payload: {
+    status: string;
+    note?: string;
+    customer_message?: string;
+    requested_documents?: DocType[];
+  },
+): Promise<{ claim_id: string; status: string; status_updated_at: string }> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/status`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function postClaimNote(
+  claimId: string,
+  payload: { note: string; visibility: NoteVisibility; author?: string },
+): Promise<ClaimNote> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/notes`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function addOfficerEstimate(
+  claimId: string,
+  payload: { item: string; part_type: PartType; amount_inr: number; reason?: string },
+): Promise<{ estimate_items: EstimateItem[] }> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/estimate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateOfficerEstimate(
+  claimId: string,
+  itemId: number,
+  payload: { item: string; part_type: PartType; amount_inr: number; reason?: string },
+): Promise<{ estimate_items: EstimateItem[] }> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/estimate/${itemId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteOfficerEstimate(
+  claimId: string,
+  itemId: number,
+): Promise<{ estimate_items: EstimateItem[] }> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/estimate/${itemId}`, {
+    method: "DELETE",
+  });
+}
+
+export function retryClaimTranslation(
+  claimId: string,
+): Promise<{ translation_status: string; translation_error: string | null }> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/translate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ force: true }),
+  });
+}

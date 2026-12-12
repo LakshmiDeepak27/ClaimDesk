@@ -1,24 +1,743 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  addCustomerDocuments,
+  addCustomerEstimate,
+  createClaim,
+  fetchCustomerClaim,
+  fetchGarages,
+  lookupPolicy,
+  uploadSinglePhoto,
+  validateImageFile,
+} from "./api";
+import { ClaimWizard } from "./components/ClaimWizard";
+import { DAMAGE_ZONES } from "./components/CarDamageSelector";
+import { HelpSheet } from "./components/HelpSheet";
+import { HomeView } from "./components/HomeView";
+import { TrackingView } from "./components/TrackingView";
+import { VerifyView } from "./components/VerifyView";
+import {
+  CLAIM_TYPE_OPTIONS,
+  clearNonSensitiveDraft,
+  loadNonSensitiveDraft,
+  saveNonSensitiveDraft,
+  todayIsoLocal,
+} from "./constants";
+import { DICTIONARIES, loadSavedLanguage, saveLanguage } from "./i18n";
+import { HelpCircleIcon } from "./icons";
+import type {
+  ClaimType,
+  CustomerClaimDetail,
+  Declarations,
+  DocType,
+  EstimateLineInput,
+  Garage,
+  LanguageCode,
+  PartType,
+  PendingPhoto,
+  Policy,
+  PortalView,
+  WizardDraft,
+} from "./types";
 
-type Row = Record<string, any>;
-const types = ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "FIR", "BOTH_KEYS"];
-const titleStatus=(s:string)=>s.replaceAll("_"," ").toLowerCase().replace(/\b\w/g,c=>c.toUpperCase());
-const steps = ["Incident", "Garage", "Declarations", "Documents", "Estimate", "Review"];
-const required: Record<string, string[]> = { accident: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE"], theft: ["RC", "DRIVING_LICENCE", "FIR", "BOTH_KEYS"], flood: ["RC", "REPAIR_ESTIMATE"], glass: ["RC", "REPAIR_ESTIMATE"] };
-async function api(path: string, init?: RequestInit) { const r = await fetch(`/api${path}`, init); const data = await r.json(); if (!r.ok) throw new Error(data.error || `Request failed (${r.status})`); return data; }
+const makeLineId = () => `est-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+const makePhotoId = () => `ph-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+const initialEstimate = (): EstimateLineInput[] => [
+  { id: makeLineId(), item: "", part_type: "metal", amount_inr: "" },
+];
+
 export default function App() {
-  const [step, setStep] = useState(0), [policyNo, setPolicyNo] = useState(""), [regNo, setRegNo] = useState(""), [policy, setPolicy] = useState<Row | null>(null), [garages, setGarages] = useState<Row[]>([]), [garageId, setGarageId] = useState(""), [claimType, setClaimType] = useState("accident"), [incidentDate, setIncidentDate] = useState(""), [description, setDescription] = useState(""), [cause, setCause] = useState("collision"), [declarations, setDeclarations] = useState({ driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false }), [docs, setDocs] = useState<string[]>([]), [estimate, setEstimate] = useState([{ item: "", part_type: "metal", amount_inr: "" }]), [claimId, setClaimId] = useState(""), [claim, setClaim] = useState<Row | null>(null), [error, setError] = useState(""), [busy, setBusy] = useState(false), [photos, setPhotos] = useState<File[]>([]), [uploading, setUploading] = useState(false), [uploadPct, setUploadPct] = useState(0), [tracking, setTracking] = useState(false), [trackRef,setTrackRef]=useState(""), [extraEstimate,setExtraEstimate]=useState({item:"",part_type:"metal",amount_inr:""});
-  useEffect(() => { api("/garages").then((d) => setGarages(d.garages)).catch((e) => setError(e.message)); }, []);
-  useEffect(() => { if (!claimId) return; const load=()=>api(`/claims/${claimId}/customer?policy_no=${encodeURIComponent(policyNo)}&reg_no=${encodeURIComponent(regNo)}`).then((d)=>setClaim(d)).catch((e)=>setError(e.message)); load(); const timer=setInterval(load,5000); return ()=>clearInterval(timer); }, [claimId,policyNo,regNo]);
-  const lookup = async () => { setBusy(true); setError(""); try { const d=await api(`/policies/lookup?policy_no=${encodeURIComponent(policyNo)}&reg_no=${encodeURIComponent(regNo)}`); setPolicy(d.policy); setStep(1); } catch(e) { setError((e as Error).message); } finally { setBusy(false); } };
-  const next = () => { setError(""); if(step===1 && (!incidentDate || !description.trim())) return setError("Add the incident date and a short description to continue."); if(step===2 && !garageId) return setError("Choose a garage, or select that you have not chosen one yet."); if(step===5 && estimate.some(x=>x.item.trim() && (!x.amount_inr || Number(x.amount_inr)<0))) return setError("Enter a valid amount for each estimate line."); setStep(Math.min(6,step+1)); };
-  const submit = async () => { if(!policy) return; setBusy(true); setError(""); try { const d=await api("/claims",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({policy_no:policy.policy_no,claim_type:claimType,incident_date:incidentDate,description,garage_id:garageId||undefined,declarations:{...declarations,cause},documents_submitted:docs,estimate:estimate.filter(x=>x.item.trim()&&x.amount_inr).map(x=>({item:x.item.trim(),part_type:x.part_type,amount_inr:Number(x.amount_inr)}))})}); setPolicyNo(policy.policy_no);setRegNo(policy.vehicle_reg_no);setClaimId(d.claim_id); setStep(7); if(photos.length) await uploadPhotos(d.claim_id,photos,policy.policy_no,policy.vehicle_reg_no); } catch(e) { setError((e as Error).message); } finally { setBusy(false); } };
-  const uploadPhotos=(id:string,files:File[],pno=policyNo,reg=regNo)=>new Promise<void>((resolve,reject)=>{ setUploading(true); let i=0; const send=()=>{ if(i>=files.length){setUploading(false);setUploadPct(100);resolve();return;} const file=files[i++]; const xhr=new XMLHttpRequest(); xhr.open("POST",`/api/claims/${id}/photos?policy_no=${encodeURIComponent(pno)}&reg_no=${encodeURIComponent(reg)}`); xhr.setRequestHeader("Content-Type",file.type); xhr.upload.onprogress=e=>{if(e.lengthComputable)setUploadPct(Math.round(((i-1+e.loaded/e.total)/files.length)*100));}; xhr.onload=()=>{if(xhr.status<200||xhr.status>=300){setUploading(false);reject(new Error(JSON.parse(xhr.responseText).error||"Photo upload failed"));return;}send();}; xhr.onerror=()=>{setUploading(false);reject(new Error("Photo upload failed. Check your connection and try again."));}; xhr.send(file); }; send(); });
-  const addPhotos=(list:FileList|null)=>{if(!list)return;const incoming=Array.from(list);const bad=incoming.find(f=>!['image/jpeg','image/png','image/webp'].includes(f.type)||f.size>8*1024*1024);if(bad){setError("Photos must be JPEG, PNG or WebP and no larger than 8 MB each.");return;}setError("");setPhotos(v=>[...v,...incoming]);};
-  const uploadLater=async(list:FileList|null)=>{if(!list||!claimId)return;const files=Array.from(list);try{await uploadPhotos(claimId,files);const d=await api(`/claims/${claimId}/customer?policy_no=${encodeURIComponent(policyNo)}&reg_no=${encodeURIComponent(regNo)}`);setClaim(d);}catch(e){setError((e as Error).message);}};
-  const trackClaim=async()=>{setBusy(true);setError("");try{const d=await api(`/claims/${trackRef.trim()}/customer?policy_no=${encodeURIComponent(policyNo)}&reg_no=${encodeURIComponent(regNo)}`);setClaimId(trackRef.trim());setClaim(d);}catch(e){setError((e as Error).message);}finally{setBusy(false);}};
-  const addMissingDocs=async(e:React.ChangeEvent<HTMLSelectElement>)=>{const value=e.target.value;if(!value)return;try{await api(`/claims/${claimId}/customer/documents`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({policy_no:policyNo,reg_no:regNo,documents:[value]})});const d=await api(`/claims/${claimId}/customer?policy_no=${encodeURIComponent(policyNo)}&reg_no=${encodeURIComponent(regNo)}`);setClaim(d);}catch(err){setError((err as Error).message)}};
-  const addEstimate=async()=>{try{await api(`/claims/${claimId}/customer/estimate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({policy_no:policyNo,reg_no:regNo,estimate:[{...extraEstimate,amount_inr:Number(extraEstimate.amount_inr)}]})});setExtraEstimate({item:"",part_type:"metal",amount_inr:""});const d=await api(`/claims/${claimId}/customer?policy_no=${encodeURIComponent(policyNo)}&reg_no=${encodeURIComponent(regNo)}`);setClaim(d);}catch(err){setError((err as Error).message)}};
-  const setDecl=(k:keyof typeof declarations,v:boolean)=>setDeclarations(x=>({...x,[k]:v}));
-  return <div className="customer-shell"><header className="topbar"><a className="brand" href="#">claimora<span> / claims</span></a><span className="secure">● Secure claim service</span></header>{claimId?<main className="tracking"><div className="eyebrow">CLAIM TRACKING</div><h1>Your claim status</h1><p className="lead">Current status: <b>{titleStatus(claim?.claim?.status||"SUBMITTED")}</b></p><section className="reference"><span>Claim reference</span><strong>{claimId}</strong><span>{claim?.claim?.vehicle_make_model} · {claim?.claim?.vehicle_reg_no}</span></section><section className="card"><h2>Claim timeline</h2><p className="muted">{claim?.missing_documents?.length?`Please add: ${claim.missing_documents.join(", ")}. We’ll continue when we receive them.`:"Your claim is with the claims team. Check here for updates."}</p><ol className="timeline">{(claim?.history||[{to_status:"SUBMITTED",actor:"customer",note:"claim filed",changed_at:new Date().toISOString()}]).map((h:Row,i:number)=><li key={i}><b>{titleStatus(h.to_status)}</b><span>{h.note||"Claim update"} · {h.changed_at}</span></li>)}</ol>{claim?.documents&&<p>Documents on file: {claim.documents.map((d:Row)=>d.doc_type).join(", ")||"None yet"}</p>}{error&&<p className="error">{error}</p>}<h3>Damage photos</h3><div className="photo-grid">{claim?.photos?.map((p:Row)=><img key={p.id} src={p.url} alt="Uploaded vehicle damage"/>)}<label className="upload-tile">Add photos<input type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={e=>uploadLater(e.target.files)}/></label></div>{uploading&&<progress value={uploadPct} max="100" aria-label="Photo upload progress"/>}<h3>Provide a missing document</h3><label>Document<select defaultValue="" onChange={addMissingDocs}><option value="">Choose document…</option>{types.filter(t=>claim?.missing_documents?.includes(t)).map(t=><option key={t} value={t}>{t.replaceAll("_"," ")}</option>)}</select></label><h3>Add a repair estimate line</h3><div className="estimate-row"><label>Item<input value={extraEstimate.item} onChange={e=>setExtraEstimate(x=>({...x,item:e.target.value}))}/></label><label>Part type<select value={extraEstimate.part_type} onChange={e=>setExtraEstimate(x=>({...x,part_type:e.target.value}))}>{["metal","plastic","rubber","fibreglass","glass","paint","labour"].map(x=><option key={x}>{x}</option>)}</select></label><label>Amount (₹)<input type="number" min="0" value={extraEstimate.amount_inr} onChange={e=>setExtraEstimate(x=>({...x,amount_inr:e.target.value}))}/></label></div><button className="secondary" disabled={!extraEstimate.item.trim()||!extraEstimate.amount_inr} onClick={addEstimate}>Add estimate line</button>{claim?.estimate_items?.map((x:Row)=><p key={x.id}>{x.item} · {x.part_type} · ₹{x.amount_inr}</p>)}</section></main>:<main className="filing"><div className="intro"><div className="eyebrow">MOTOR CLAIMS</div><h1>Let’s get your claim started.</h1><p>We’ll guide you through the details. You can submit now and add supporting information later.</p></div>{step===0?<section className="card verify"><h2>Find your policy</h2><p className="muted">Use the policy number and vehicle registration shown on your policy documents.</p><label>Policy number<input value={policyNo} onChange={e=>setPolicyNo(e.target.value)} placeholder="e.g. MP-1006" autoComplete="off"/></label><label>Vehicle registration<input value={regNo} onChange={e=>setRegNo(e.target.value)} placeholder="e.g. KA01AB1234" autoComplete="off"/></label>{error&&<p className="error" role="alert">{error}</p>}<button className="primary" disabled={busy||!policyNo||!regNo} onClick={lookup}>{busy?"Checking policy…":"Continue"}</button><button className="text-button track-toggle" onClick={()=>{setTracking(!tracking);setError("")}}>{tracking?"File a new claim":"Already filed? Track a claim"}</button>{tracking&&<div className="track-fields"><label>Claim reference<input value={trackRef} onChange={e=>setTrackRef(e.target.value)} placeholder="e.g. CL-0117"/></label><button className="primary" disabled={busy||!trackRef||!policyNo||!regNo} onClick={trackClaim}>{busy?"Finding claim…":"Find claim"}</button></div>}</section>:<><nav className="stepper" aria-label="Claim filing steps">{steps.map((s,i)=><button key={s} className={step===i+1?"active":step>i+1?"done":""} onClick={()=>i+1<step&&setStep(i+1)} aria-current={step===i+1?"step":undefined}><span>{step>i+1?"✓":i+1}</span>{s}</button>)}</nav><section className="card form-card"><div className="step-heading"><span className="eyebrow">STEP {step} OF 6</span><h2>{steps[step-1]}</h2></div>{step===1&&<><div className="policy-summary"><b>{policy?.holder_first_name}</b><span>{policy?.vehicle_make_model} · {policy?.vehicle_reg_no}</span><span>Policy {policy?.policy_no}</span></div><label>What happened?<select value={claimType} onChange={e=>setClaimType(e.target.value)}><option value="accident">Accident</option><option value="glass">Broken glass</option><option value="flood">Flood or water damage</option><option value="theft">Theft</option></select></label><label>Incident date<input type="date" value={incidentDate} onChange={e=>setIncidentDate(e.target.value)}/></label><label>Tell us what happened<textarea rows={4} value={description} onChange={e=>setDescription(e.target.value)} placeholder="Share the key details in your own words"/></label></>}{step===2&&<><p className="muted">Choose where you plan to repair the vehicle. You can continue if this is not decided yet.</p><label>Repair garage<select value={garageId} onChange={e=>setGarageId(e.target.value)}><option value="">I haven't chosen a garage yet</option>{garages.map(g=><option value={g.garage_id} key={g.garage_id}>{g.name} · {g.city}{g.network?" · Network":""}</option>)}</select></label></>}{step===3&&<><p className="muted">Please answer based on what you know about the incident.</p><label>What caused the damage?<select value={cause} onChange={e=>setCause(e.target.value)}><option value="collision">Collision / accident</option><option value="fire">Fire</option><option value="theft">Theft</option><option value="flood">Flood / natural event</option><option value="glass_breakage">Broken glass</option><option value="mechanical_breakdown">Mechanical breakdown</option><option value="wear_and_tear">Wear and tear</option><option value="other">Other</option></select></label><label className="check"><input type="checkbox" checked={declarations.driver_had_valid_licence} onChange={e=>setDecl("driver_had_valid_licence",e.target.checked)}/>The driver had a valid driving licence</label><label className="check"><input type="checkbox" checked={declarations.alcohol_involved} onChange={e=>setDecl("alcohol_involved",e.target.checked)}/>Alcohol or drugs were involved</label><label className="check"><input type="checkbox" checked={declarations.commercial_use} onChange={e=>setDecl("commercial_use",e.target.checked)}/>The vehicle was being used commercially</label></>}{step===4&&<><p className="muted">Select documents you already have. You can submit the claim without them and provide them later.</p>{(required[claimType]||types).map(d=><label className="check doc-check" key={d}><input type="checkbox" checked={docs.includes(d)} onChange={e=>setDocs(v=>e.target.checked?[...v,d]:v.filter(x=>x!==d))}/><span><b>{d.replaceAll("_"," ")}</b><small>{(required[claimType]||[]).includes(d)?"Usually needed for this claim type":"Supporting document"}</small></span></label>)}<h3>Damage photos</h3><p className="muted">Photos help us understand the damage. Add them now or after filing.</p><label className="file-picker">Choose damage photos<input type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={e=>addPhotos(e.target.files)}/></label><small>JPEG, PNG or WebP · up to 8 MB each</small>{photos.length>0&&<div className="photo-grid">{photos.map((f,i)=><figure key={`${f.name}-${i}`}><img src={URL.createObjectURL(f)} alt={`Selected photo ${i+1}`}/><figcaption>{f.name}</figcaption></figure>)}</div>}</>}{step===5&&<><p className="muted">Add any repair estimate lines you have. This is optional and can be updated later.</p>{estimate.map((line,i)=><div className="estimate-row" key={i}><label>Item<input value={line.item} onChange={e=>setEstimate(v=>v.map((x,j)=>j===i?{...x,item:e.target.value}:x))} placeholder="e.g. Rear bumper"/></label><label>Part type<select value={line.part_type} onChange={e=>setEstimate(v=>v.map((x,j)=>j===i?{...x,part_type:e.target.value}:x))}>{["metal","plastic","rubber","fibreglass","glass","paint","labour"].map(x=><option key={x}>{x}</option>)}</select></label><label>Amount (₹)<input type="number" min="0" step="1" value={line.amount_inr} onChange={e=>setEstimate(v=>v.map((x,j)=>j===i?{...x,amount_inr:e.target.value}:x))}/></label><button className="text-button" onClick={()=>setEstimate(v=>v.filter((_,j)=>j!==i))}>Remove line</button></div>)}<button className="secondary" onClick={()=>setEstimate(v=>[...v,{item:"",part_type:"metal",amount_inr:""}])}>+ Add estimate line</button></>}{step===6&&<><p className="muted">Review what you’ve entered. You can go back and change anything before filing.</p><dl className="review-list"><dt>Policy</dt><dd>{policy?.policy_no} · {policy?.vehicle_reg_no}</dd><dt>Claim type</dt><dd>{claimType}</dd><dt>Incident</dt><dd>{incidentDate} · {description}</dd><dt>Garage</dt><dd>{garages.find(g=>g.garage_id===garageId)?.name||"Not chosen yet"}</dd><dt>Documents</dt><dd>{docs.join(", ")||"None yet"}</dd><dt>Estimate lines</dt><dd>{estimate.filter(x=>x.item.trim()).length||"None"}</dd><dt>Damage photos</dt><dd>{photos.length} selected</dd></dl></>}{error&&<p className="error" role="alert">{error}</p>}<div className="form-actions">{step>1&&<button className="secondary" onClick={()=>{setError("");setStep(step-1)}}>Back</button>}{step<6?<button className="primary" onClick={next}>Continue</button>:<button className="primary" disabled={busy} onClick={submit}>{busy?"Submitting claim…":"Submit claim"}</button>}</div></section></>}<footer>Need help? Your policy details are handled securely.</footer></main>}</div>;
+  const [language, setLanguage] = useState<LanguageCode>(() => loadSavedLanguage());
+  const [view, setView] = useState<PortalView>("home");
+  const [draft, setDraft] = useState<WizardDraft | null>(() => loadNonSensitiveDraft());
+  const [resumingDraft, setResumingDraft] = useState(false);
+  const [helpTopic, setHelpTopic] = useState<"general" | "incident-types" | null>(null);
+
+  const handleLanguageChange = (next: LanguageCode) => {
+    setLanguage(next);
+    saveLanguage(next);
+  };
+  const t = DICTIONARIES[language];
+
+  // Verification credentials (in-memory only, never persisted to localStorage)
+  const [policyNo, setPolicyNo] = useState("");
+  const [regNo, setRegNo] = useState("");
+  const [trackClaimRef, setTrackClaimRef] = useState("");
+  const [policy, setPolicy] = useState<Policy | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyError, setVerifyError] = useState("");
+
+  // Garages
+  const [garages, setGarages] = useState<Garage[]>([]);
+  const [garagesLoading, setGaragesLoading] = useState(true);
+  const [garagesError, setGaragesError] = useState("");
+
+  // Wizard state
+  const [step, setStep] = useState(1);
+  const [claimType, setClaimType] = useState<ClaimType>("accident");
+  const [incidentDate, setIncidentDate] = useState("");
+  const [description, setDescription] = useState("");
+  const [damagedAreas, setDamagedAreas] = useState<string[]>([]);
+  const [garageId, setGarageId] = useState("");
+  const [cause, setCause] = useState("collision");
+  const [declarations, setDeclarations] = useState<Declarations>({
+    driver_had_valid_licence: true,
+    alcohol_involved: false,
+    commercial_use: false,
+  });
+  const [docs, setDocs] = useState<DocType[]>([]);
+  const [photos, setPhotos] = useState<PendingPhoto[]>([]);
+  const [estimate, setEstimate] = useState<EstimateLineInput[]>(initialEstimate);
+  const [wizardError, setWizardError] = useState("");
+  const [submitBusy, setSubmitBusy] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+
+  // Tracking state
+  const [activeClaimId, setActiveClaimId] = useState("");
+  const [justSubmitted, setJustSubmitted] = useState(false);
+  const [claimDetail, setClaimDetail] = useState<CustomerClaimDetail | null>(null);
+  const [trackLoading, setTrackLoading] = useState(false);
+  const [trackError, setTrackError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [actionSuccess, setActionSuccess] = useState("");
+  const [trackUploading, setTrackUploading] = useState(false);
+  const [trackUploadPct, setTrackUploadPct] = useState(0);
+  const [failedPhotos, setFailedPhotos] = useState<PendingPhoto[]>([]);
+
+  const photosRef = useRef<PendingPhoto[]>(photos);
+  photosRef.current = photos;
+  const failedPhotosRef = useRef<PendingPhoto[]>(failedPhotos);
+  failedPhotosRef.current = failedPhotos;
+
+  useEffect(() => {
+    return () => {
+      for (const p of photosRef.current) URL.revokeObjectURL(p.previewUrl);
+      for (const p of failedPhotosRef.current) URL.revokeObjectURL(p.previewUrl);
+    };
+  }, []);
+
+  const loadGarages = useCallback(async () => {
+    setGaragesLoading(true);
+    setGaragesError("");
+    try {
+      const list = await fetchGarages();
+      setGarages(list);
+    } catch (err) {
+      setGaragesError((err as Error).message);
+    } finally {
+      setGaragesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGarages();
+  }, [loadGarages]);
+
+  // Autosave non-sensitive wizard draft
+  useEffect(() => {
+    if (view !== "wizard") return;
+    const hasContent =
+      step > 1 ||
+      incidentDate.length > 0 ||
+      description.trim().length > 0 ||
+      damagedAreas.length > 0 ||
+      garageId.length > 0 ||
+      docs.length > 0 ||
+      estimate.some((l) => l.item.trim() || l.amount_inr.trim());
+    if (!hasContent) return;
+    const nextDraft: WizardDraft = {
+      step,
+      claimType,
+      incidentDate,
+      description,
+      damagedAreas,
+      garageId,
+      cause,
+      declarations,
+      docs,
+      estimate,
+      updatedAt: new Date().toISOString(),
+    };
+    saveNonSensitiveDraft(nextDraft);
+    setDraft(nextDraft);
+  }, [view, step, claimType, incidentDate, description, damagedAreas, garageId, cause, declarations, docs, estimate]);
+
+  const refreshTracking = useCallback(
+    async (id = activeClaimId, pno = policyNo, rno = regNo, silent = false) => {
+      if (!id || !pno || !rno) return;
+      if (!silent) setTrackLoading(true);
+      setTrackError("");
+      try {
+        const data = await fetchCustomerClaim(id, pno, rno);
+        setClaimDetail(data);
+      } catch (err) {
+        if (!silent || !claimDetail) {
+          setTrackError((err as Error).message);
+        }
+      } finally {
+        if (!silent) setTrackLoading(false);
+      }
+    },
+    [activeClaimId, policyNo, regNo, claimDetail],
+  );
+
+  useEffect(() => {
+    if (view !== "tracking" || !activeClaimId) return;
+    void refreshTracking(activeClaimId, policyNo, regNo, false);
+    const timer = window.setInterval(() => {
+      void refreshTracking(activeClaimId, policyNo, regNo, true);
+    }, 5000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, activeClaimId]);
+
+  const resetWizardState = (clearStoredDraft: boolean) => {
+    for (const p of photos) URL.revokeObjectURL(p.previewUrl);
+    setStep(1);
+    setClaimType("accident");
+    setIncidentDate("");
+    setDescription("");
+    setDamagedAreas([]);
+    setGarageId("");
+    setCause("collision");
+    setDeclarations({
+      driver_had_valid_licence: true,
+      alcohol_involved: false,
+      commercial_use: false,
+    });
+    setDocs([]);
+    setPhotos([]);
+    setEstimate(initialEstimate());
+    setWizardError("");
+    if (clearStoredDraft) {
+      clearNonSensitiveDraft();
+      setDraft(null);
+    }
+  };
+
+  const applyDraft = (saved: WizardDraft) => {
+    setStep(saved.step);
+    setClaimType(saved.claimType);
+    setIncidentDate(saved.incidentDate);
+    setDescription(saved.description);
+    setDamagedAreas(saved.damagedAreas ?? []);
+    setGarageId(saved.garageId);
+    setCause(saved.cause);
+    setDeclarations(saved.declarations);
+    setDocs(saved.docs);
+    setEstimate(saved.estimate);
+  };
+
+  const goHome = () => {
+    setVerifyError("");
+    setWizardError("");
+    setActionError("");
+    setActionSuccess("");
+    setView("home");
+    setDraft(loadNonSensitiveDraft());
+  };
+
+  const handleStartFile = () => {
+    setVerifyError("");
+    setResumingDraft(false);
+    resetWizardState(false);
+    if (policy) {
+      setView("wizard");
+    } else {
+      setView("verify-file");
+    }
+  };
+
+  const handleResumeDraft = () => {
+    if (!draft) return;
+    setVerifyError("");
+    applyDraft(draft);
+    setResumingDraft(true);
+    if (policy) {
+      setView("wizard");
+    } else {
+      setView("verify-file");
+    }
+  };
+
+  const handleDiscardDraft = () => {
+    clearNonSensitiveDraft();
+    setDraft(null);
+    setResumingDraft(false);
+  };
+
+  const handleStartTrack = () => {
+    setVerifyError("");
+    setView("verify-track");
+  };
+
+  const handleVerifySubmit = async () => {
+    setVerifyBusy(true);
+    setVerifyError("");
+    try {
+      if (view === "verify-file") {
+        const verified = await lookupPolicy(policyNo, regNo);
+        setPolicy(verified);
+        setPolicyNo(verified.policy_no);
+        setRegNo(verified.vehicle_reg_no);
+        if (!resumingDraft) {
+          resetWizardState(false);
+        }
+        setResumingDraft(false);
+        setView("wizard");
+      } else {
+        const cleanRef = trackClaimRef.trim().toUpperCase();
+        const detail = await fetchCustomerClaim(cleanRef, policyNo, regNo);
+        setActiveClaimId(detail.claim.claim_id);
+        setPolicyNo(detail.claim.policy_no);
+        setRegNo(detail.claim.vehicle_reg_no);
+        setClaimDetail(detail);
+        setJustSubmitted(false);
+        setFailedPhotos([]);
+        setActionError("");
+        setActionSuccess("");
+        setView("tracking");
+      }
+    } catch (err) {
+      setVerifyError((err as Error).message);
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const handleSelectClaimType = (nextType: ClaimType) => {
+    const prevDefault = CLAIM_TYPE_OPTIONS.find((t) => t.value === claimType)?.defaultCause;
+    const nextDefault = CLAIM_TYPE_OPTIONS.find((t) => t.value === nextType)?.defaultCause ?? "collision";
+    setClaimType(nextType);
+    if (!cause || cause === prevDefault) {
+      setCause(nextDefault);
+    }
+  };
+
+  const validateStep = (currentStep: number): string | null => {
+    if (currentStep === 1) {
+      const today = todayIsoLocal();
+      if (!incidentDate) return "Select the date when the incident happened.";
+      if (incidentDate > today) return "Incident date cannot be in the future.";
+      if (!description.trim() && damagedAreas.length === 0) {
+        return "Tap damaged areas on the car or add a short description to continue.";
+      }
+    }
+    if (currentStep === 2) {
+      if (!garageId) return "Choose a repair garage, or select \"I haven't chosen a garage yet\".";
+    }
+    if (currentStep === 5) {
+      for (const line of estimate) {
+        const hasItem = line.item.trim().length > 0;
+        const hasAmt = line.amount_inr.trim().length > 0;
+        if (hasItem && !hasAmt) {
+          return `Enter an estimated amount for "${line.item.trim()}".`;
+        }
+        if (!hasItem && hasAmt) {
+          return "Enter a part or service name for each estimate amount.";
+        }
+        if (hasAmt && (Number.isNaN(Number(line.amount_inr)) || Number(line.amount_inr) < 0 || !Number.isInteger(Number(line.amount_inr)))) {
+          return "Estimate amounts must be whole rupees (0 or more).";
+        }
+      }
+    }
+    return null;
+  };
+
+  const handleWizardStepChange = (nextStep: number) => {
+    setWizardError("");
+    if (nextStep > step) {
+      const problem = validateStep(step);
+      if (problem) {
+        setWizardError(problem);
+        return;
+      }
+    }
+    setStep(Math.min(6, Math.max(1, nextStep)));
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const handleAddWizardPhotos = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setWizardError("");
+    if (photos.length >= 10) {
+      setWizardError("You can attach up to 10 damage photos per claim.");
+      return;
+    }
+    const accepted: PendingPhoto[] = [];
+    for (const file of Array.from(fileList)) {
+      if (photos.length + accepted.length >= 10) break;
+      const err = validateImageFile(file);
+      if (err) {
+        setWizardError(err);
+        continue;
+      }
+      accepted.push({
+        id: makePhotoId(),
+        file,
+        previewUrl: URL.createObjectURL(file),
+      });
+    }
+    if (accepted.length > 0) {
+      setPhotos((prev) => [...prev, ...accepted]);
+    }
+  };
+
+  const handleRemoveWizardPhoto = (id: string) => {
+    setPhotos((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.id !== id);
+    });
+  };
+
+  const uploadBatchToClaim = async (
+    claimId: string,
+    batch: PendingPhoto[],
+    pno: string,
+    rno: string,
+    onPct: (pct: number) => void,
+  ): Promise<PendingPhoto[]> => {
+    const remaining = [...batch];
+    const failed: PendingPhoto[] = [];
+    for (let i = 0; i < remaining.length; i += 1) {
+      const item = remaining[i];
+      try {
+        await uploadSinglePhoto(claimId, item.file, pno, rno, (filePct) => {
+          onPct(Math.round(((i + filePct / 100) / remaining.length) * 100));
+        });
+        URL.revokeObjectURL(item.previewUrl);
+      } catch {
+        failed.push(item);
+      }
+    }
+    onPct(100);
+    return failed;
+  };
+
+  const handleSubmitClaim = async () => {
+    if (!policy || submitBusy) return;
+    setWizardError("");
+    setSubmitBusy(true);
+    setUploadProgress(0);
+    try {
+      const cleanEstimate = estimate
+        .filter((l) => l.item.trim().length > 0 && l.amount_inr.trim().length > 0)
+        .map((l) => ({
+          item: l.item.trim(),
+          part_type: l.part_type as PartType,
+          amount_inr: Number(l.amount_inr),
+        }));
+
+      const areaLabels = damagedAreas.map((z) => DAMAGE_ZONES[z]?.label ?? z);
+      const rawDesc = description.trim();
+      const baseStatement =
+        rawDesc || (areaLabels.length > 0 ? `Damaged areas: ${areaLabels.join(", ")}` : "");
+
+      const created = await createClaim({
+        policy_no: policy.policy_no,
+        reg_no: policy.vehicle_reg_no,
+        claim_type: claimType,
+        incident_date: incidentDate,
+        description: baseStatement,
+        source_language: language,
+        damaged_areas: areaLabels,
+        garage_id: garageId && garageId !== "UNDECIDED" ? garageId : undefined,
+        declarations: {
+          ...declarations,
+          cause,
+        },
+        documents_submitted: docs,
+        estimate: cleanEstimate,
+      });
+
+      const pendingBatch = [...photos];
+      setPhotos([]);
+      clearNonSensitiveDraft();
+      setDraft(null);
+
+      let failed: PendingPhoto[] = [];
+      if (pendingBatch.length > 0) {
+        failed = await uploadBatchToClaim(
+          created.claim_id,
+          pendingBatch,
+          policy.policy_no,
+          policy.vehicle_reg_no,
+          setUploadProgress,
+        );
+      }
+
+      setActiveClaimId(created.claim_id);
+      setPolicyNo(policy.policy_no);
+      setRegNo(policy.vehicle_reg_no);
+      setJustSubmitted(true);
+      setFailedPhotos(failed);
+      setActionError("");
+      setActionSuccess("");
+      setClaimDetail(null);
+      setView("tracking");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (err) {
+      setWizardError((err as Error).message);
+    } finally {
+      setSubmitBusy(false);
+    }
+  };
+
+  const handleTrackingUploadPhotos = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || !activeClaimId) return;
+    setActionError("");
+    setActionSuccess("");
+    const valid: PendingPhoto[] = [];
+    for (const file of Array.from(fileList)) {
+      const err = validateImageFile(file);
+      if (err) {
+        setActionError(err);
+        continue;
+      }
+      valid.push({ id: makePhotoId(), file, previewUrl: URL.createObjectURL(file) });
+    }
+    if (valid.length === 0) return;
+
+    setTrackUploading(true);
+    setTrackUploadPct(0);
+    const failed = await uploadBatchToClaim(
+      activeClaimId,
+      valid,
+      policyNo,
+      regNo,
+      setTrackUploadPct,
+    );
+    setTrackUploading(false);
+    if (failed.length > 0) {
+      setFailedPhotos((prev) => [...prev, ...failed]);
+      setActionError("Some photos could not be uploaded. Tap Retry upload above.");
+    } else {
+      setActionSuccess(
+        `${valid.length} damage photo${valid.length === 1 ? "" : "s"} uploaded.`,
+      );
+    }
+    await refreshTracking(activeClaimId, policyNo, regNo, true);
+  };
+
+  const handleRetryFailedPhotos = async () => {
+    if (failedPhotos.length === 0 || !activeClaimId) return;
+    setActionError("");
+    setActionSuccess("");
+    setTrackUploading(true);
+    setTrackUploadPct(0);
+    const batch = [...failedPhotos];
+    const stillFailed = await uploadBatchToClaim(
+      activeClaimId,
+      batch,
+      policyNo,
+      regNo,
+      setTrackUploadPct,
+    );
+    setTrackUploading(false);
+    setFailedPhotos(stillFailed);
+    if (stillFailed.length === 0) {
+      setActionSuccess("All pending damage photos uploaded successfully.");
+    } else {
+      setActionError(`${stillFailed.length} photo(s) still failed. Check your connection and retry.`);
+    }
+    await refreshTracking(activeClaimId, policyNo, regNo, true);
+  };
+
+  const handleAddDocument = async (doc: DocType) => {
+    if (!activeClaimId) return;
+    setActionError("");
+    setActionSuccess("");
+    try {
+      await addCustomerDocuments(activeClaimId, policyNo, regNo, [doc]);
+      setActionSuccess("Document recorded on your claim.");
+      await refreshTracking(activeClaimId, policyNo, regNo, true);
+    } catch (err) {
+      setActionError((err as Error).message);
+    }
+  };
+
+  const handleAddEstimate = async (
+    item: string,
+    partType: PartType,
+    amountInr: number,
+  ): Promise<boolean> => {
+    if (!activeClaimId) return false;
+    setActionError("");
+    setActionSuccess("");
+    try {
+      await addCustomerEstimate(activeClaimId, policyNo, regNo, [
+        { item, part_type: partType, amount_inr: amountInr },
+      ]);
+      setActionSuccess("Repair estimate line added.");
+      await refreshTracking(activeClaimId, policyNo, regNo, true);
+      return true;
+    } catch (err) {
+      setActionError((err as Error).message);
+      return false;
+    }
+  };
+
+  return (
+    <div className="app-root">
+      {view === "home" && (
+        <header className="home-topbar">
+          <div className="home-topbar-inner">
+            <button
+              type="button"
+              className="home-icon-btn"
+              onClick={() => setHelpTopic("general")}
+              aria-label="Open claim guide"
+            >
+              <HelpCircleIcon className="icon-sm" />
+            </button>
+            <button type="button" className="home-logo-btn" onClick={goHome}>
+              <img src="/claimdesk-logo.png" alt="ClaimDesk — Motor claims, made simple." className="claimdesk-logo-light" />
+            </button>
+            <button
+              type="button"
+              className="home-track-pill"
+              onClick={handleStartTrack}
+            >
+              {t.trackShort}
+            </button>
+          </div>
+        </header>
+      )}
+
+      {view === "home" && (
+        <HomeView
+          language={language}
+          draft={draft}
+          onChangeLanguage={handleLanguageChange}
+          onStartFile={handleStartFile}
+          onStartTrack={handleStartTrack}
+          onResumeDraft={handleResumeDraft}
+          onDiscardDraft={handleDiscardDraft}
+          onOpenHelp={() => setHelpTopic("general")}
+        />
+      )}
+
+      {(view === "verify-file" || view === "verify-track") && (
+        <VerifyView
+          mode={view === "verify-file" ? "file" : "track"}
+          language={language}
+          policyNo={policyNo}
+          regNo={regNo}
+          claimRef={trackClaimRef}
+          resumingStep={resumingDraft ? step : null}
+          busy={verifyBusy}
+          error={verifyError}
+          onChangeLanguage={handleLanguageChange}
+          onChangePolicyNo={setPolicyNo}
+          onChangeRegNo={setRegNo}
+          onChangeClaimRef={setTrackClaimRef}
+          onSubmit={() => void handleVerifySubmit()}
+          onSwitchMode={(nextMode) => {
+            setVerifyError("");
+            setView(nextMode === "file" ? "verify-file" : "verify-track");
+          }}
+          onBackHome={goHome}
+          onOpenHelp={() => setHelpTopic("general")}
+        />
+      )}
+
+      {view === "wizard" && policy && (
+        <ClaimWizard
+          step={step}
+          language={language}
+          policy={policy}
+          garages={garages}
+          garagesLoading={garagesLoading}
+          garagesError={garagesError}
+          claimType={claimType}
+          incidentDate={incidentDate}
+          description={description}
+          damagedAreas={damagedAreas}
+          garageId={garageId}
+          cause={cause}
+          declarations={declarations}
+          docs={docs}
+          photos={photos}
+          estimate={estimate}
+          error={wizardError}
+          busy={submitBusy}
+          uploadProgress={uploadProgress}
+          onChangeLanguage={handleLanguageChange}
+          onStepChange={handleWizardStepChange}
+          onSelectClaimType={handleSelectClaimType}
+          onChangeIncidentDate={setIncidentDate}
+          onChangeDescription={setDescription}
+          onToggleDamagedArea={(zoneId) =>
+            setDamagedAreas((prev) =>
+              prev.includes(zoneId) ? prev.filter((z) => z !== zoneId) : [...prev, zoneId],
+            )
+          }
+          onClearDamagedAreas={() => setDamagedAreas([])}
+          onChangeGarageId={setGarageId}
+          onRetryGarages={() => void loadGarages()}
+          onChangeCause={setCause}
+          onChangeDeclaration={(k, v) => setDeclarations((prev) => ({ ...prev, [k]: v }))}
+          onToggleDoc={(doc) =>
+            setDocs((prev) =>
+              prev.includes(doc) ? prev.filter((d) => d !== doc) : [...prev, doc],
+            )
+          }
+          onAddPhotos={handleAddWizardPhotos}
+          onRemovePhoto={handleRemoveWizardPhoto}
+          onAddEstimateLine={() =>
+            setEstimate((prev) => [
+              ...prev,
+              { id: makeLineId(), item: "", part_type: "metal", amount_inr: "" },
+            ])
+          }
+          onUpdateEstimateLine={(id, patch) =>
+            setEstimate((prev) =>
+              prev.map((line) => (line.id === id ? { ...line, ...patch } : line)),
+            )
+          }
+          onRemoveEstimateLine={(id) =>
+            setEstimate((prev) => (prev.length > 1 ? prev.filter((l) => l.id !== id) : prev))
+          }
+          onSubmit={() => void handleSubmitClaim()}
+          onExitToVerify={() => {
+            setPolicy(null);
+            setVerifyError("");
+            setView("verify-file");
+          }}
+          onOpenHelp={(topic) => setHelpTopic(topic)}
+        />
+      )}
+
+      {view === "tracking" && (
+        <TrackingView
+          claimId={activeClaimId}
+          language={language}
+          justSubmitted={justSubmitted}
+          detail={claimDetail}
+          loading={trackLoading}
+          error={trackError}
+          actionError={actionError}
+          actionSuccess={actionSuccess}
+          uploading={trackUploading}
+          uploadProgress={trackUploadPct}
+          failedPhotos={failedPhotos}
+          onChangeLanguage={handleLanguageChange}
+          onRetryLoad={() => void refreshTracking(activeClaimId, policyNo, regNo, false)}
+          onUploadPhotos={(files) => void handleTrackingUploadPhotos(files)}
+          onRetryFailedPhotos={() => void handleRetryFailedPhotos()}
+          onAddDocument={handleAddDocument}
+          onAddEstimate={handleAddEstimate}
+          onBackHome={goHome}
+          onOpenHelp={() => setHelpTopic("general")}
+        />
+      )}
+
+      <HelpSheet
+        open={helpTopic !== null}
+        topic={helpTopic ?? "general"}
+        onClose={() => setHelpTopic(null)}
+      />
+    </div>
+  );
 }
