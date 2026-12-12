@@ -3,6 +3,8 @@
 // WAL/connections stay valid. Seed sources are read-only, so reset is lossless.
 
 import type { DatabaseSync } from "node:sqlite";
+import { basename, resolve } from "node:path";
+import { unlinkSync } from "node:fs";
 import { migrations } from "./schema.js";
 import { seedAll, type SeedCounts } from "./seed.js";
 
@@ -18,6 +20,10 @@ const BUSINESS_TABLES = [
 ] as const;
 
 export function resetDatabase(db: DatabaseSync): SeedCounts {
+  const evidenceDir = resolve(import.meta.dirname, "..", "..", "..", "data", "evidence");
+  const generatedFiles = (db.prepare("SELECT stored_path FROM claim_photos").all() as { stored_path: string }[])
+    .map((row) => resolve(evidenceDir, basename(row.stored_path)))
+    .filter((path) => path.startsWith(evidenceDir + "/") || path.startsWith(evidenceDir + "\\"));
   // PRAGMA foreign_keys cannot change inside a transaction.
   db.exec("PRAGMA foreign_keys = OFF;");
   db.exec("BEGIN;");
@@ -30,6 +36,7 @@ export function resetDatabase(db: DatabaseSync): SeedCounts {
     }
     const counts = seedAll(db);
     db.exec("COMMIT;");
+    for (const path of generatedFiles) { try { unlinkSync(path); } catch { /* already removed */ } }
     return counts;
   } catch (error) {
     db.exec("ROLLBACK;");

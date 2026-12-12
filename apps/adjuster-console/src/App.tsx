@@ -1,49 +1,12 @@
-import { useEffect, useState } from "react";
-
-interface Health {
-  status: string;
-  service: string;
-  database: string;
-  timestamp: string;
-}
-
-export default function App() {
-  const [health, setHealth] = useState<Health | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    fetch("/api/health")
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json() as Promise<Health>;
-      })
-      .then(setHealth)
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "unknown error"),
-      );
-  }, []);
-
-  return (
-    <main>
-      <h1>Claimora — Adjuster Console</h1>
-      <p>Triage, assess and settle customer claims.</p>
-
-      <section>
-        <h2>Backend status</h2>
-        {error && <p className="error">API unreachable: {error}</p>}
-        {!error && !health && <p>Checking…</p>}
-        {health && (
-          <ul>
-            <li>
-              API: <strong>{health.status}</strong> ({health.service})
-            </li>
-            <li>
-              Database: <strong>{health.database}</strong>
-            </li>
-            <li>Server time: {health.timestamp}</li>
-          </ul>
-        )}
-      </section>
-    </main>
-  );
-}
+import { useCallback, useEffect, useState } from "react";
+type Row=Record<string,any>;
+const statuses=["SUBMITTED","DOCS_PENDING","MANUAL_REVIEW","SENIOR_REVIEW","FAST_TRACK_APPROVED","APPROVED","REJECT_RECOMMENDED","CUSTOMER_CONFIRMATION_PENDING","SETTLED","REJECTED","AUTO_CLOSED"];
+async function api(path:string,init?:RequestInit){const r=await fetch(`/api${path}`,init);const d=await r.json();if(!r.ok)throw new Error(d.error||`Request failed (${r.status})`);return d;}
+const title=(s:string)=>s.replaceAll("_"," ").toLowerCase().replace(/\b\w/g,c=>c.toUpperCase());
+export default function App(){const [rows,setRows]=useState<Row[]>([]),[search,setSearch]=useState(""),[status,setStatus]=useState(""),[type,setType]=useState(""),[sort,setSort]=useState("newest"),[selected,setSelected]=useState(""),[detail,setDetail]=useState<Row|null>(null),[error,setError]=useState(""),[loading,setLoading]=useState(true),[note,setNote]=useState(""),[saving,setSaving]=useState(false),[notice,setNotice]=useState("");
+const load=useCallback(async()=>{setError("");try{const params=new URLSearchParams({search,status,type,sort});const d=await api(`/claims?${params}`);setRows(d.claims);if(d.claims.length&&(!selected||!d.claims.some((row:Row)=>row.claim_id===selected)))setSelected(d.claims[0].claim_id);}catch(e){setError((e as Error).message);}finally{setLoading(false);}},[search,status,type,sort,selected]);
+useEffect(()=>{const t=setTimeout(load,180);return()=>clearTimeout(t);},[load]);
+useEffect(()=>{if(!selected){setDetail(null);return;}let live=true;api(`/claims/${selected}`).then(d=>{if(live)setDetail(d)}).catch(e=>{if(live)setError((e as Error).message)});return()=>{live=false};},[selected,notice]);
+const updateStatus=async(e:React.ChangeEvent<HTMLSelectElement>)=>{if(!selected)return;setSaving(true);setError("");try{await api(`/claims/${selected}/status`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({status:e.target.value,note:"Status updated by claims officer"})});setNotice(String(Date.now()));await load();}catch(e){setError((e as Error).message)}finally{setSaving(false)}};
+const addNote=async()=>{if(!selected||!note.trim())return;setSaving(true);setError("");try{await api(`/claims/${selected}/notes`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({note})});setNote("");setNotice(String(Date.now()));}catch(e){setError((e as Error).message)}finally{setSaving(false)}};
+const c=detail?.claim;return <div className="ops-app"><header className="ops-top"><a className="ops-brand">claimora<span> / operations</span></a><div className="agent"><i/>Claims workspace</div></header><main className="ops-layout"><aside className="queue"><div className="queue-title"><div><div className="eyebrow">CLAIMS OPERATIONS</div><h1>Claims queue</h1></div><span className="count">{rows.length}</span></div><label className="search"><span>⌕</span><input aria-label="Search claims" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search claim, policy, customer…"/></label><div className="filters"><label>Status<select value={status} onChange={e=>setStatus(e.target.value)}><option value="">All statuses</option>{statuses.map(s=><option key={s}>{s}</option>)}</select></label><label>Type<select value={type} onChange={e=>setType(e.target.value)}><option value="">All types</option>{["accident","glass","flood","theft"].map(s=><option key={s}>{s}</option>)}</select></label></div><label className="sort-label">Sort by<select value={sort} onChange={e=>setSort(e.target.value)}><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label>{error&&<div className="ops-error" role="alert">{error}</div>}{loading?<p className="queue-state">Loading claims…</p>:rows.length===0?<div className="queue-empty"><b>No claims found</b><span>Try adjusting your search or filters.</span></div>:<div className="claim-list">{rows.map(r=><button className={`claim-row ${selected===r.claim_id?"selected":""}`} key={r.claim_id} onClick={()=>setSelected(r.claim_id)}><div className="row-top"><b>{r.claim_id}</b><span className={`status-dot s-${r.status.toLowerCase()}`}>{title(r.status)}</span></div><div className="row-car">{r.vehicle_make_model} · {r.vehicle_reg_no}</div><div className="row-meta"><span>{r.holder_first_name} · {title(r.claim_type)}</span><time>{r.incident_date}</time></div><div className="row-bottom"><span>{r.garage_name||"Garage not chosen"}</span><span>{r.document_count} docs · {r.photo_count} photos</span></div></button>)}</div>}</aside><section className="detail-pane">{!selected||!detail?<div className="detail-placeholder"><div className="placeholder-icon">▤</div><h2>Select a claim</h2><p>Choose a claim from the queue to review its details and history.</p></div>:<><div className="detail-head"><div><div className="eyebrow">CLAIM DETAIL</div><h1>{c.claim_id}</h1><p>{c.holder_first_name} · {c.policy_no} · {c.vehicle_reg_no}</p></div><span className={`status-dot s-${c.status.toLowerCase()}`}>{title(c.status)}</span></div><div className="detail-scroll"><section className="detail-card summary-card"><div className="card-title"><h2>Claim overview</h2><span>Reported {c.reported_at}</span></div><div className="overview-grid"><div><small>Claim type</small><b>{title(c.claim_type)}</b></div><div><small>Incident date</small><b>{c.incident_date}</b></div><div><small>Vehicle</small><b>{c.vehicle_make_model}</b></div><div><small>Registration</small><b>{c.vehicle_reg_no}</b></div><div><small>Garage</small><b>{c.garage_name||"Not selected"}</b></div><div><small>Repair network</small><b>{c.garage_id?(c.garage_network?"Network garage":"Outside network"):"Not selected"}</b></div></div><div className="description"><small>Incident description</small><p>{c.description}</p></div></section><section className="detail-card"><h2>Policy & vehicle</h2><div className="overview-grid"><div><small>Policyholder</small><b>{c.holder_first_name}</b></div><div><small>Policy period</small><b>{c.start_date} — {c.end_date}</b></div><div><small>Insured value</small><b>₹{Number(c.idv_inr).toLocaleString("en-IN")}</b></div><div><small>Zero depreciation</small><b>{c.zero_dep_addon?"Included":"Not included"}</b></div></div></section><section className="detail-card"><div className="card-title"><h2>Documents & photos</h2><span>{detail.documents?.length||0} docs · {detail.photos?.length||0} photos</span></div><div className="doc-tags">{detail.documents?.map((d:Row)=><span key={d.id} className="doc-tag">✓ {title(d.doc_type)}</span>)}</div>{!detail.documents?.length&&<p className="subtle">No documents recorded.</p>}<div className="ops-photo-grid">{detail.photos?.map((p:Row)=><a href={p.url} target="_blank" rel="noreferrer" key={p.id}><img src={p.url} alt="Vehicle damage evidence"/><span>{p.file_name}</span></a>)}</div>{!detail.photos?.length&&<p className="subtle">No damage photos uploaded.</p>}</section><section className="detail-card"><div className="card-title"><h2>Repair estimate</h2><span>{detail.estimate_items?.length||0} lines</span></div>{detail.estimate_items?.length?<div className="estimate-table"><div className="estimate-line head"><span>Item</span><span>Part</span><span>Amount</span></div>{detail.estimate_items.map((x:Row)=><div className="estimate-line" key={x.id}><span>{x.item}</span><span>{title(x.part_type)}</span><b>₹{Number(x.amount_inr).toLocaleString("en-IN")}</b></div>)}</div>:<p className="subtle">No estimate provided.</p>}</section><section className="detail-card action-card"><h2>Officer actions</h2><label>Update claim status<select disabled={saving} value={c.status} onChange={updateStatus}>{statuses.map(s=><option key={s}>{s}</option>)}</select></label><p className="subtle">The customer timeline reflects status changes. Officer notes remain internal.</p><label>Internal note<textarea rows={3} value={note} onChange={e=>setNote(e.target.value)} placeholder="Record context for the claims team"/></label><button className="ops-primary" disabled={saving||!note.trim()} onClick={addNote}>{saving?"Saving…":"Add internal note"}</button>{detail.notes?.length>0&&<div className="notes"><h3>Internal notes</h3>{detail.notes.map((n:Row)=><article key={n.id}><p>{n.note}</p><small>{n.created_at} · Internal</small></article>)}</div>}</section><section className="detail-card history-card"><h2>Claim history</h2>{detail.history?.map((h:Row,i:number)=><div className="history-item" key={i}><i/><div><b>{title(h.to_status)}</b><span>{h.note||"Status recorded"}</span><small>{h.changed_at} · {h.actor}</small></div></div>)}</section></div></>}</section></main></div>}
