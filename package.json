@@ -16,6 +16,8 @@
     "dev:adjuster": "npm run dev --workspace apps/adjuster-console",
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
+    "score": "py tools/checker/check_practice.py http://localhost:4000",
+    "score:watch": "node tools/score-watch.mjs",
     "test": "npm run test --workspace apps/api"
   },
   "devDependencies": {
