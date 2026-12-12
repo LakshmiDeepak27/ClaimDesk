@@ -1,6 +1,7 @@
 import cors from "cors";
 import express from "express";
 import { db } from "./db.js";
+import { createRouter } from "./routes.js";
 import { resetDatabase } from "./reset.js";
 import { istNow } from "./time.js";
 
@@ -8,6 +9,7 @@ const app = express();
 const port = Number(process.env.PORT ?? 4000);
 
 app.use(cors());
+app.use("/api", createRouter(db));
 
 // Liveness probe: verifies the process is up and SQLite is reachable.
 app.get("/api/health", (_req, res) => {

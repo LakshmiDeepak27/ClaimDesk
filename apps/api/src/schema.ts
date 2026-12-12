@@ -8,7 +8,7 @@ export interface Migration {
   sql: string;
 }
 
-const CLAIM_STATUSES = [
+export const CLAIM_STATUSES = [
   "SUBMITTED", // Level 1: initial status for newly filed claims (not in seed)
   "DOCS_PENDING",
   "MANUAL_REVIEW",
@@ -22,7 +22,7 @@ const CLAIM_STATUSES = [
   "AUTO_CLOSED",
 ] as const;
 
-const PART_TYPES = [
+export const PART_TYPES = [
   "plastic",
   "metal",
   "paint",
@@ -33,7 +33,7 @@ const PART_TYPES = [
   "total",
 ] as const;
 
-const DOC_TYPES = [
+export const DOC_TYPES = [
   "RC",
   "DRIVING_LICENCE",
   "REPAIR_ESTIMATE",
