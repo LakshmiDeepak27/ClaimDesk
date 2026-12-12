@@ -19,6 +19,21 @@ import {
   type QueueClaim,
 } from "./api";
 import { EvidenceReviewSection } from "./components/EvidenceReviewSection";
+import {
+  AlertIcon,
+  CameraIcon,
+  CheckCircleIcon,
+  ClaimTypeIcon,
+  ClockIcon,
+  FileTextIcon,
+  FilterLinesIcon,
+  InboxIcon,
+  LayersIcon,
+  RefreshIcon,
+  SearchIcon,
+  ShieldIcon,
+  WrenchIcon,
+} from "./components/Icons";
 import { PhotoInspectionModal } from "./components/PhotoInspectionModal";
 
 const STATUSES = [
@@ -35,16 +50,6 @@ const STATUSES = [
   "AUTO_CLOSED",
 ] as const;
 
-const STATUS_TABS = [
-  { label: "All", status: "", key: "ALL" },
-  { label: "Submitted", status: "SUBMITTED", key: "SUBMITTED" },
-  { label: "Docs Pending", status: "DOCS_PENDING", key: "DOCS_PENDING" },
-  { label: "Manual Review", status: "MANUAL_REVIEW", key: "MANUAL_REVIEW" },
-  { label: "Senior Review", status: "SENIOR_REVIEW", key: "SENIOR_REVIEW" },
-  { label: "Approved", status: "APPROVED", key: "APPROVED" },
-  { label: "Rejected", status: "REJECTED", key: "REJECTED" },
-] as const;
-
 const CONSEQUENTIAL_STATUSES = new Set([
   "APPROVED",
   "FAST_TRACK_APPROVED",
@@ -55,7 +60,25 @@ const CONSEQUENTIAL_STATUSES = new Set([
   "AUTO_CLOSED",
 ]);
 
-const CLOSED_STATUSES = new Set(["APPROVED", "FAST_TRACK_APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"]);
+const CLOSED_STATUSES = new Set([
+  "APPROVED",
+  "FAST_TRACK_APPROVED",
+  "SETTLED",
+  "REJECTED",
+  "AUTO_CLOSED",
+]);
+
+const PENDING_STATUSES = new Set([
+  "SUBMITTED",
+  "DOCS_PENDING",
+  "CUSTOMER_CONFIRMATION_PENDING",
+]);
+
+const REVIEW_STATUSES = new Set([
+  "MANUAL_REVIEW",
+  "SENIOR_REVIEW",
+  "REJECT_RECOMMENDED",
+]);
 
 const PART_TYPES: PartType[] = ["metal", "plastic", "glass", "rubber", "labour"];
 
@@ -66,19 +89,57 @@ const LANG_LABELS: Record<string, string> = {
   kn: "ಕನ್ನಡ (Kannada)",
 };
 
+const MISSING_DOC_PHRASE: Record<DocType, string> = {
+  PHOTOS: "photos",
+  REPAIR_ESTIMATE: "repair estimate",
+  RC: "registration certificate",
+  DRIVING_LICENCE: "driving licence",
+  FIR: "police FIR",
+  BOTH_KEYS: "both keys",
+};
+
 const title = (s: string) =>
   s
     .replaceAll("_", " ")
     .toLowerCase()
     .replace(/\b\w/g, (c) => c.toUpperCase());
 
-const formatInr = (n: unknown) => `₹${Number(n || 0).toLocaleString("en-IN")}`;
+function formatInboxStatus(status: string): string {
+  if (status === "DOCS_PENDING") return "Documents pending";
+  if (status === "FAST_TRACK_APPROVED") return "Fast-track approved";
+  return title(status);
+}
+
+function formatHeaderStatus(status: string): string {
+  if (status === "DOCS_PENDING") return "Docs pending";
+  if (status === "FAST_TRACK_APPROVED") return "Fast-track approved";
+  return title(status);
+}
+
+function formatClaimSubtitleType(claimType: string): string {
+  if (claimType === "theft") return "Theft claim";
+  return `${title(claimType)} damage`;
+}
 
 function formatAgeBadge(ageDays: number, status: string): { label: string; urgent: boolean } {
   if (ageDays <= 0) return { label: "Today", urgent: false };
   const open = !CLOSED_STATUSES.has(status);
   return { label: `${ageDays}d`, urgent: open && ageDays >= 3 };
 }
+
+function formatMissingSummary(missingDocs: DocType[]): string {
+  const items = missingDocs.map((d) => MISSING_DOC_PHRASE[d] ?? title(d).toLowerCase());
+  if (items.length === 0) return "";
+  const formatted =
+    items.length === 1
+      ? items[0]
+      : items.length === 2
+        ? `${items[0]} and ${items[1]}`
+        : `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
+  return formatted.charAt(0).toUpperCase() + formatted.slice(1);
+}
+
+const formatInr = (n: unknown) => `₹${Number(n || 0).toLocaleString("en-IN")}`;
 
 function parseDamagedAreas(c: { damaged_areas_json?: string | null; description?: string }): string[] {
   let areas: string[] = [];
@@ -104,12 +165,17 @@ interface PendingConfirm {
   onConfirm: () => Promise<void>;
 }
 
+type InboxTab = "ALL" | "PENDING" | "REVIEW";
+type ReviewTab = "Overview" | "Evidence" | "Estimate" | "Policy" | "Activity";
+
 export default function App() {
   const [rows, setRows] = useState<QueueClaim[]>([]);
   const [total, setTotal] = useState(0);
   const [statusCounts, setStatusCounts] = useState<Record<string, number>>({});
   const [queueMode, setQueueMode] = useState<"cards" | "table">("cards");
+  const [showFiltersDrawer, setShowFiltersDrawer] = useState(false);
 
+  const [inboxTab, setInboxTab] = useState<InboxTab>("ALL");
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
   const [type, setType] = useState("");
@@ -120,19 +186,21 @@ export default function App() {
 
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [notice, setNotice] = useState("");
 
-  // Action state
+  // Action & Update Claim modal state
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [nextStatus, setNextStatus] = useState("");
   const [statusReason, setStatusReason] = useState("");
   const [statusCustomerMsg, setStatusCustomerMsg] = useState("");
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
 
   // Notes state (strictly separated)
-  const [noteMode, setNoteMode] = useState<NoteVisibility>("internal");
   const [noteInput, setNoteInput] = useState("");
+  const [customerMsgInput, setCustomerMsgInput] = useState("");
 
   // Estimate editor state
   const [estItem, setEstItem] = useState("");
@@ -143,27 +211,27 @@ export default function App() {
 
   // Evidence & history state
   const [timelineTab, setTimelineTab] = useState<"history" | "audit">("history");
+  const [reviewTab, setReviewTab] = useState<ReviewTab>("Evidence");
   const [photoModalIndex, setPhotoModalIndex] = useState<number | null>(null);
   const [translating, setTranslating] = useState(false);
+  const [evidenceRequestTrigger, setEvidenceRequestTrigger] = useState<{
+    nonce: number;
+    docs?: DocType[];
+  } | null>(null);
 
-  const loadQueue = useCallback(async () => {
+  const loadQueue = useCallback(async (manual = false) => {
     setError("");
+    if (manual) setRefreshing(true);
     try {
       const d = await fetchClaimsQueue({ search, status, type, sort });
       setRows(d.claims);
       setTotal(d.total ?? d.claims.length);
       setStatusCounts(d.status_counts ?? {});
-      setSelected((cur) => {
-        if (d.claims.length === 0) return "";
-        if (!cur || !d.claims.some((row) => row.claim_id === cur)) {
-          return d.claims[0].claim_id;
-        }
-        return cur;
-      });
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [search, status, type, sort]);
 
@@ -172,7 +240,29 @@ export default function App() {
     return () => clearTimeout(t);
   }, [loadQueue]);
 
+  const visibleRows = useMemo(() => {
+    if (status) return rows;
+    if (inboxTab === "PENDING") {
+      return rows.filter((r) => PENDING_STATUSES.has(r.status));
+    }
+    if (inboxTab === "REVIEW") {
+      return rows.filter((r) => REVIEW_STATUSES.has(r.status));
+    }
+    return rows;
+  }, [rows, inboxTab, status]);
+
   useEffect(() => {
+    setSelected((cur) => {
+      if (visibleRows.length === 0) return "";
+      if (!cur || !visibleRows.some((row) => row.claim_id === cur)) {
+        return visibleRows[0].claim_id;
+      }
+      return cur;
+    });
+  }, [visibleRows]);
+
+  useEffect(() => {
+    setEvidenceRequestTrigger(null);
     if (!selected) {
       setDetail(null);
       return;
@@ -202,21 +292,21 @@ export default function App() {
   }, [selected, notice]);
 
   const currentIndex = useMemo(
-    () => rows.findIndex((r) => r.claim_id === selected),
-    [rows, selected],
+    () => visibleRows.findIndex((r) => r.claim_id === selected),
+    [visibleRows, selected],
   );
 
   const stepClaim = useCallback(
     (delta: number) => {
       if (currentIndex === -1) return;
-      const target = rows[currentIndex + delta];
+      const target = visibleRows[currentIndex + delta];
       if (target) {
         setSelected(target.claim_id);
         setFeedback("");
         setError("");
       }
     },
-    [currentIndex, rows],
+    [currentIndex, visibleRows],
   );
 
   useEffect(() => {
@@ -247,6 +337,7 @@ export default function App() {
       await updateClaimStatus(selected, payload);
       setStatusReason("");
       setStatusCustomerMsg("");
+      setUpdateModalOpen(false);
       setFeedback(`Status updated to ${title(payload.status)}.`);
       setNotice(String(Date.now()));
       await loadQueue();
@@ -361,26 +452,29 @@ export default function App() {
     });
   };
 
-  const handleAddNote = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!selected || !noteInput.trim() || saving) return;
-    const trimmed = noteInput.trim();
+  const submitNoteWithMode = async (mode: NoteVisibility, rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!selected || !trimmed || saving) return;
 
-    const submitNote = async () => {
+    const execute = async () => {
       setSaving(true);
       setError("");
       setFeedback("");
       try {
         await postClaimNote(selected, {
           note: trimmed,
-          visibility: noteMode,
+          visibility: mode,
           author: "officer",
         });
-        setNoteInput("");
+        if (mode === "internal") {
+          setNoteInput("");
+        } else {
+          setCustomerMsgInput("");
+        }
         setFeedback(
-          noteMode === "customer"
-            ? "Customer-visible message posted to tracking & audit log."
-            : "Internal note saved privately (hidden from customer).",
+          mode === "customer"
+            ? "Customer message posted to tracking & audit log."
+            : "Internal note saved.",
         );
         setNotice(String(Date.now()));
       } catch (err) {
@@ -391,16 +485,26 @@ export default function App() {
       }
     };
 
-    if (noteMode === "customer") {
+    if (mode === "customer") {
       setPendingConfirm({
         title: "Send customer-visible message",
         body: `This message will appear on ${selected}'s customer tracking screen: "${trimmed}"`,
-        onConfirm: submitNote,
+        onConfirm: execute,
       });
       return;
     }
 
-    await submitNote();
+    await execute();
+  };
+
+  const handleSaveInternalNote = async (e?: FormEvent) => {
+    e?.preventDefault();
+    await submitNoteWithMode("internal", noteInput);
+  };
+
+  const handleSendCustomerMessage = async (e: FormEvent) => {
+    e.preventDefault();
+    await submitNoteWithMode("customer", customerMsgInput);
   };
 
   const handleEstimateSubmit = async (e: FormEvent) => {
@@ -489,6 +593,11 @@ export default function App() {
     }
   };
 
+  const triggerRequestEvidence = () => {
+    setReviewTab("Evidence");
+    setEvidenceRequestTrigger({ nonce: Date.now() });
+  };
+
   const c = detail?.claim;
   const hasExclusionSignal = Boolean(
     c && (!c.driver_had_valid_licence || c.alcohol_involved || c.commercial_use),
@@ -499,84 +608,120 @@ export default function App() {
   );
   const internalNotes = (detail?.notes ?? []).filter((n) => n.visibility !== "customer");
   const customerMessages = (detail?.notes ?? []).filter((n) => n.visibility === "customer");
+  const workspaceCount = statusCounts.ALL ?? total;
+  const pendingCount = useMemo(
+    () =>
+      (statusCounts.SUBMITTED ?? 0) +
+      (statusCounts.DOCS_PENDING ?? 0) +
+      (statusCounts.CUSTOMER_CONFIRMATION_PENDING ?? 0),
+    [statusCounts],
+  );
+  const reviewCount = useMemo(
+    () =>
+      (statusCounts.MANUAL_REVIEW ?? 0) +
+      (statusCounts.SENIOR_REVIEW ?? 0) +
+      (statusCounts.REJECT_RECOMMENDED ?? 0),
+    [statusCounts],
+  );
+  const missingDocs = detail?.missing_documents ?? [];
+  const latestInternalNote = internalNotes[0] ?? null;
 
   return (
     <div className="ops-app">
+      {/* Top dark navigation bar matching Customer Portal */}
       <header className="ops-top">
         <div className="ops-brand-wrap">
-          <span className="ops-logo-pill">
-            <img src="/claimdesk-logo.png" alt="ClaimDesk" />
+          <span className="claimdesk-logo-pill">
+            <img src="/claimdesk-logo.png" alt="ClaimDesk" className="claimdesk-logo-badge-img" />
           </span>
-          <span className="ops-brand-sub">Claims Operations Workspace</span>
+          <span className="ops-brand-sub">Operations workspace</span>
         </div>
         <div className="ops-top-right">
-          <button type="button" className="ops-refresh-btn" onClick={() => void loadQueue()}>
-            Refresh queue
+          <button
+            type="button"
+            className="ops-top-icon-btn"
+            aria-label="Refresh claims queue"
+            title="Refresh claims queue"
+            disabled={refreshing}
+            onClick={() => void loadQueue(true)}
+          >
+            <RefreshIcon className={`icon-xs ${refreshing ? "spin" : ""}`} />
           </button>
           <div className="agent">
             <i />
-            Claims Officer
+            Officer
           </div>
         </div>
       </header>
 
-      <main className="ops-layout">
-        <aside className="queue" aria-label="Claims queue">
-          <div className="queue-title">
-            <div>
-              <div className="eyebrow">CLAIMS QUEUE</div>
-              <h1>Review Inbox</h1>
-            </div>
-            <div className="queue-head-right">
-              <div className="view-switch" role="group" aria-label="Queue layout">
-                <button
-                  type="button"
-                  className={queueMode === "cards" ? "active" : ""}
-                  onClick={() => setQueueMode("cards")}
-                >
-                  Cards
-                </button>
-                <button
-                  type="button"
-                  className={queueMode === "table" ? "active" : ""}
-                  onClick={() => setQueueMode("table")}
-                >
-                  Table
-                </button>
-              </div>
-              <span className="count" title={`${rows.length} shown of ${total}`}>
-                {total}
-              </span>
-            </div>
-          </div>
+      <div className="ops-shell">
+        {/* Far-left slim icon rail */}
+        <nav className="icon-rail" aria-label="Workspace navigation">
+          <button
+            type="button"
+            className={`rail-icon-btn ${queueMode === "cards" && !showFiltersDrawer ? "active" : ""}`}
+            title="Review inbox"
+            aria-label="Review inbox"
+            onClick={() => {
+              setQueueMode("cards");
+              setShowFiltersDrawer(false);
+            }}
+          >
+            <InboxIcon className="icon-md" />
+          </button>
 
-          <div className="quick-chips-bar" role="tablist" aria-label="Status tabs with claim counts">
-            {STATUS_TABS.map((tab) => {
-              const count = statusCounts[tab.key];
-              return (
-                <button
-                  key={tab.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={status === tab.status}
-                  className={`q-chip ${status === tab.status ? "active" : ""}`}
-                  onClick={() => setStatus(tab.status)}
-                >
-                  {tab.label}
-                  {typeof count === "number" ? ` (${count})` : ""}
-                </button>
-              );
-            })}
+          <button
+            type="button"
+            className={`rail-icon-btn ${queueMode === "table" ? "active" : ""}`}
+            title="Toggle queue table view"
+            aria-label="Toggle queue table view"
+            onClick={() => setQueueMode((m) => (m === "cards" ? "table" : "cards"))}
+          >
+            <FileTextIcon className="icon-md" />
+          </button>
+
+          <button
+            type="button"
+            className="rail-icon-btn"
+            title="Reset all filters & refresh"
+            aria-label="Reset all filters & refresh"
+            onClick={() => {
+              setInboxTab("ALL");
+              setSearch("");
+              setStatus("");
+              setType("");
+              void loadQueue(true);
+            }}
+          >
+            <LayersIcon className="icon-md" />
+          </button>
+
+          <button
+            type="button"
+            className={`rail-icon-btn ${showFiltersDrawer ? "active" : ""}`}
+            title="Filter & sort options"
+            aria-label="Filter & sort options"
+            onClick={() => setShowFiltersDrawer((v) => !v)}
+          >
+            <FilterLinesIcon className="icon-md" />
+          </button>
+        </nav>
+
+        {/* Review inbox column */}
+        <aside className="queue" aria-label="Claims queue">
+          <div className="queue-header">
+            <h1>Review inbox</h1>
+            <p className="queue-subtitle">{workspaceCount} claims in workspace</p>
           </div>
 
           <div className="search-wrap">
             <label className="search">
-              <span aria-hidden="true">⌕</span>
+              <SearchIcon className="search-icon" />
               <input
                 aria-label="Search claims"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Claim ID, policy, reg no, holder…"
+                placeholder="Search claims..."
               />
               {search && (
                 <button
@@ -591,42 +736,87 @@ export default function App() {
             </label>
           </div>
 
-          <div className="filters">
-            <label>
-              Status
-              <select value={status} onChange={(e) => setStatus(e.target.value)}>
-                <option value="">All statuses ({statusCounts.ALL ?? total})</option>
-                {STATUSES.map((s) => (
-                  <option key={s} value={s}>
-                    {title(s)} ({statusCounts[s] ?? 0})
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              Incident Type
-              <select value={type} onChange={(e) => setType(e.target.value)}>
-                <option value="">All types</option>
-                {["accident", "glass", "flood", "theft"].map((s) => (
-                  <option key={s} value={s}>
-                    {title(s)}
-                  </option>
-                ))}
-              </select>
-            </label>
+          <div className="inbox-tabs" role="tablist" aria-label="Inbox filter tabs">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inboxTab === "ALL" && !status}
+              className={`inbox-tab-pill ${inboxTab === "ALL" && !status ? "active" : ""}`}
+              onClick={() => {
+                setInboxTab("ALL");
+                setStatus("");
+              }}
+            >
+              <span>All claims</span>
+              <em className="tab-count">{workspaceCount}</em>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inboxTab === "PENDING" && !status}
+              className={`inbox-tab-pill ${inboxTab === "PENDING" && !status ? "active" : ""}`}
+              onClick={() => {
+                setInboxTab("PENDING");
+                setStatus("");
+              }}
+            >
+              <span>Pending</span>
+              <em className="tab-count">{pendingCount}</em>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inboxTab === "REVIEW" && !status}
+              className={`inbox-tab-pill ${inboxTab === "REVIEW" && !status ? "active" : ""}`}
+              onClick={() => {
+                setInboxTab("REVIEW");
+                setStatus("");
+              }}
+            >
+              <span>Review</span>
+              <em className="tab-count">{reviewCount}</em>
+            </button>
           </div>
 
-          <label className="sort-label">
-            Sort order
-            <select value={sort} onChange={(e) => setSort(e.target.value)}>
-              <option value="newest">Created: newest first</option>
-              <option value="oldest">Created: oldest first</option>
-              <option value="status_updated_desc">Status updated: recent first</option>
-              <option value="status_updated_asc">Status updated: oldest first</option>
-              <option value="reported_desc">Reported: newest first</option>
-              <option value="reported_asc">Reported: oldest first</option>
-            </select>
-          </label>
+          {showFiltersDrawer && (
+            <div className="inbox-adv-filters">
+              <div className="filters">
+                <label>
+                  Status
+                  <select value={status} onChange={(e) => setStatus(e.target.value)}>
+                    <option value="">All ({statusCounts.ALL ?? total})</option>
+                    {STATUSES.map((s) => (
+                      <option key={s} value={s}>
+                        {title(s)} ({statusCounts[s] ?? 0})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Type
+                  <select value={type} onChange={(e) => setType(e.target.value)}>
+                    <option value="">All types</option>
+                    {["accident", "glass", "flood", "theft"].map((s) => (
+                      <option key={s} value={s}>
+                        {title(s)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <label className="sort-label">
+                Sort order
+                <select value={sort} onChange={(e) => setSort(e.target.value)}>
+                  <option value="newest">Created: newest first</option>
+                  <option value="oldest">Created: oldest first</option>
+                  <option value="status_updated_desc">Status updated: recent</option>
+                  <option value="status_updated_asc">Status updated: oldest</option>
+                  <option value="reported_desc">Reported: newest</option>
+                  <option value="reported_asc">Reported: oldest</option>
+                </select>
+              </label>
+            </div>
+          )}
 
           {error && (
             <div className="ops-error" role="alert">
@@ -635,12 +825,20 @@ export default function App() {
           )}
 
           {loading ? (
-            <p className="queue-state">Loading claims queue…</p>
-          ) : rows.length === 0 ? (
+            <div className="queue-skeleton">
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="skeleton-card-item">
+                  <div className="skeleton-line w-40" />
+                  <div className="skeleton-line w-75" />
+                  <div className="skeleton-line w-55" />
+                </div>
+              ))}
+            </div>
+          ) : visibleRows.length === 0 ? (
             <div className="queue-empty">
               <b>No matching claims</b>
-              <span>Adjust search text, status tab, or incident filter.</span>
-              {(search || status || type) && (
+              <span>Adjust search text or filter tab.</span>
+              {(search || status || type || inboxTab !== "ALL") && (
                 <button
                   type="button"
                   className="q-reset-btn"
@@ -648,9 +846,10 @@ export default function App() {
                     setSearch("");
                     setStatus("");
                     setType("");
+                    setInboxTab("ALL");
                   }}
                 >
-                  Clear all filters
+                  Clear filters
                 </button>
               )}
             </div>
@@ -660,58 +859,49 @@ export default function App() {
                 <thead>
                   <tr>
                     <th>Claim</th>
-                    <th>Vehicle / Policy</th>
-                    <th>Age</th>
+                    <th>Holder</th>
                     <th>Status</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((r) => {
-                    const age = formatAgeBadge(r.age_days ?? 0, r.status);
-                    return (
-                      <tr
-                        key={r.claim_id}
-                        className={selected === r.claim_id ? "selected" : ""}
-                        onClick={() => {
-                          setSelected(r.claim_id);
-                          setFeedback("");
-                          setError("");
-                        }}
-                      >
-                        <td>
-                          <strong>{r.claim_id}</strong>
-                          <small>{title(r.claim_type)}</small>
-                        </td>
-                        <td>
-                          <span>{r.vehicle_reg_no}</span>
-                          <small>{r.policy_no}</small>
-                        </td>
-                        <td>
-                          <span className={`age-pill ${age.urgent ? "is-urgent" : ""}`}>
-                            {age.label}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`status-dot s-${String(r.status).toLowerCase()}`}>
-                            {title(r.status)}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {visibleRows.map((r) => (
+                    <tr
+                      key={r.claim_id}
+                      className={selected === r.claim_id ? "selected" : ""}
+                      onClick={() => {
+                        setSelected(r.claim_id);
+                        setFeedback("");
+                        setError("");
+                      }}
+                    >
+                      <td>
+                        <strong>{r.claim_id}</strong>
+                        <small>{r.vehicle_make_model}</small>
+                      </td>
+                      <td>
+                        <span>{r.holder_first_name}</span>
+                        <small>{r.vehicle_reg_no}</small>
+                      </td>
+                      <td>
+                        <span className={`status-dot s-${String(r.status).toLowerCase()}`}>
+                          {formatInboxStatus(r.status)}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
           ) : (
             <div className="claim-list">
-              {rows.map((r) => {
+              {visibleRows.map((r) => {
                 const rowRisk =
                   !r.driver_had_valid_licence || r.alcohol_involved || r.commercial_use;
                 const age = formatAgeBadge(r.age_days ?? 0, r.status);
                 return (
                   <button
                     type="button"
-                    className={`claim-row ${selected === r.claim_id ? "selected" : ""}`}
+                    className={`claim-card-item ${selected === r.claim_id ? "selected" : ""}`}
                     key={r.claim_id}
                     onClick={() => {
                       setSelected(r.claim_id);
@@ -719,37 +909,30 @@ export default function App() {
                       setError("");
                     }}
                   >
-                    <div className="row-top">
-                      <span className="row-id-wrap">
-                        <b>{r.claim_id}</b>
-                        <span className={`age-pill ${age.urgent ? "is-urgent" : ""}`}>
-                          {age.label}
-                        </span>
+                    <div className="claim-card-id-row">
+                      <strong>{r.claim_id}</strong>
+                      <span className="claim-card-flags">
                         {rowRisk && <span className="mini-risk-badge">Flag</span>}
                         {r.source_language && r.source_language !== "en" && (
                           <span className="mini-lang-badge">
                             {String(r.source_language).toUpperCase()}
                           </span>
                         )}
+                        <span className={`age-pill ${age.urgent ? "is-urgent" : ""}`}>
+                          {age.label}
+                        </span>
                       </span>
+                    </div>
+                    <div className="claim-card-sub">
+                      {r.vehicle_make_model} · {r.holder_first_name}
+                    </div>
+                    <div className="claim-card-footer">
                       <span className={`status-dot s-${String(r.status).toLowerCase()}`}>
-                        {title(r.status)}
+                        {formatInboxStatus(r.status)}
                       </span>
-                    </div>
-                    <div className="row-car">
-                      {r.vehicle_make_model} · {r.vehicle_reg_no}
-                    </div>
-                    <div className="row-meta">
-                      <span>
-                        {r.holder_first_name} · {r.policy_no} · {title(r.claim_type)}
-                      </span>
-                      <time>{r.incident_date}</time>
-                    </div>
-                    <div className="row-bottom">
-                      <span>{r.garage_name || "Garage not chosen"}</span>
-                      <span>
-                        {r.document_count} docs · {r.photo_count} photos
-                      </span>
+                      <small className="claim-card-ev-hint">
+                        {r.document_count}d · {r.photo_count}p
+                      </small>
                     </div>
                   </button>
                 );
@@ -758,685 +941,962 @@ export default function App() {
           )}
         </aside>
 
+        {/* Main Workspace */}
         <section className="detail-pane" aria-label="Claim review workspace">
           {!selected || !detail || !c ? (
             <div className="detail-placeholder">
-              <div className="placeholder-icon">▤</div>
+              <div className="placeholder-icon">
+                <InboxIcon className="icon-md" />
+              </div>
               <h2>{detailLoading ? "Loading claim…" : "Select a claim"}</h2>
               <p>
-                Choose any claim in the queue to inspect policy coverage, damage evidence, translated
-                statement, estimate lines, and audit history.
+                Choose any claim in the review inbox to inspect evidence, repair estimates, policy
+                details, and audit activity.
               </p>
             </div>
           ) : (
             <>
               <div className="detail-head">
-                <div className="detail-head-main">
-                  <div className="detail-title-line">
-                    <h1>{c.claim_id}</h1>
-                    <span className={`status-dot s-${String(c.status).toLowerCase()}`}>
-                      {title(c.status)}
-                    </span>
-                    <span className={`age-pill ${formatAgeBadge(c.age_days ?? 0, c.status).urgent ? "is-urgent" : ""}`}>
-                      Age: {formatAgeBadge(c.age_days ?? 0, c.status).label}
-                    </span>
-                    {hasExclusionSignal && <span className="risk-pill">Exclusion flag</span>}
+                <div className="detail-head-identity">
+                  <div className="detail-type-avatar" aria-hidden="true">
+                    <ClaimTypeIcon claimType={c.claim_type} className="icon-md" />
                   </div>
-                  <p>
-                    {c.holder_first_name} · Policy {c.policy_no} · {c.vehicle_make_model} ({c.vehicle_reg_no})
-                  </p>
+                  <div className="detail-head-main">
+                    <div className="detail-title-line">
+                      <h1>{c.claim_id}</h1>
+                      <span className={`status-dot s-${String(c.status).toLowerCase()}`}>
+                        {formatHeaderStatus(c.status)}
+                      </span>
+                      <span
+                        className={`age-pill ${
+                          formatAgeBadge(c.age_days ?? 0, c.status).urgent ? "is-urgent" : ""
+                        }`}
+                      >
+                        <ClockIcon className="age-clock-icon" />
+                        {formatAgeBadge(c.age_days ?? 0, c.status).label}
+                      </span>
+                      {hasExclusionSignal && <span className="risk-pill">Exclusion flag</span>}
+                    </div>
+                    <p className="detail-meta-primary">
+                      {c.holder_first_name} · {c.vehicle_make_model} · {c.policy_no}
+                    </p>
+                    <p className="detail-meta-secondary">
+                      {formatClaimSubtitleType(c.claim_type)} · {c.vehicle_reg_no}
+                    </p>
+                  </div>
                 </div>
 
                 <div className="detail-nav-group" role="navigation" aria-label="Queue claim stepping">
-                  <button
-                    type="button"
-                    className="ops-nav-btn"
-                    disabled={currentIndex <= 0}
-                    onClick={() => stepClaim(-1)}
-                    title="Previous claim (Alt + Up)"
-                  >
-                    ← Prev
-                  </button>
                   <span className="nav-position tabular">
-                    {currentIndex >= 0 ? `${currentIndex + 1} / ${rows.length}` : "—"}
+                    {currentIndex >= 0 ? `${currentIndex + 1} / ${visibleRows.length}` : "—"}
                   </span>
+                  {currentIndex > 0 && (
+                    <button
+                      type="button"
+                      className="ops-nav-btn is-subtle"
+                      onClick={() => stepClaim(-1)}
+                      title="Previous claim (Alt + Up)"
+                    >
+                      ← Prev
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="ops-nav-btn"
-                    disabled={currentIndex === -1 || currentIndex >= rows.length - 1}
+                    className="ops-nav-btn is-next"
+                    disabled={currentIndex === -1 || currentIndex >= visibleRows.length - 1}
                     onClick={() => stepClaim(1)}
                     title="Next claim (Alt + Down)"
                   >
-                    Next →
+                    Next claim →
                   </button>
                 </div>
               </div>
 
-              <div className="detail-scroll">
-                {feedback && (
-                  <div className="ops-feedback" role="status">
-                    {feedback}
-                  </div>
-                )}
+              <nav className="review-tabs" aria-label="Claim review sections" role="tablist">
+                {(
+                  [
+                    { id: "Overview", label: "Overview", badge: null },
+                    {
+                      id: "Evidence",
+                      label: "Evidence",
+                      badge: missingDocs.length > 0 ? `${missingDocs.length} missing` : null,
+                      warn: missingDocs.length > 0,
+                    },
+                    {
+                      id: "Estimate",
+                      label: "Estimate",
+                      badge: detail.estimate_items.length > 0 ? String(detail.estimate_items.length) : null,
+                    },
+                    { id: "Policy", label: "Policy", badge: hasExclusionSignal ? "Flag" : null, warn: hasExclusionSignal },
+                    {
+                      id: "Activity",
+                      label: "Activity",
+                      badge: String(detail.history.length + detail.audit_trail.length),
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={reviewTab === tab.id}
+                    className={reviewTab === tab.id ? "active" : ""}
+                    onClick={() => setReviewTab(tab.id)}
+                  >
+                    <span>{tab.label}</span>
+                    {tab.badge && (
+                      <em className={`review-tab-badge ${"warn" in tab && tab.warn ? "is-warn" : ""}`}>
+                        {tab.badge}
+                      </em>
+                    )}
+                  </button>
+                ))}
+              </nav>
 
-                {/* Quick Officer Workflow Action Strip */}
-                <section className="detail-card workflow-strip-card">
-                  <div className="workflow-strip-row">
-                    <div>
-                      <small className="eyebrow">OFFICER WORKFLOW</small>
-                      <p className="subtle-inline">
-                        {detail.missing_documents.length > 0
-                          ? `${detail.missing_documents.length} required evidence item(s) still missing`
-                          : "All required evidence items present"}
-                      </p>
-                    </div>
-                    <div className="workflow-cta-group">
-                      <button
-                        type="button"
-                        className="ops-action-pill"
-                        onClick={() =>
-                          document
-                            .getElementById("evidence-review-section")
-                            ?.scrollIntoView({ behavior: "smooth", block: "start" })
-                        }
-                        disabled={saving}
-                      >
-                        Review &amp; request evidence
-                      </button>
-                      <button
-                        type="button"
-                        className="ops-action-pill"
-                        disabled={saving || c.status === "SENIOR_REVIEW"}
-                        onClick={handleEscalateSenior}
-                      >
-                        Escalate to senior review
-                      </button>
-                      <button
-                        type="button"
-                        className="ops-action-pill"
-                        disabled={saving || c.status === "MANUAL_REVIEW"}
-                        onClick={() =>
-                          void performStatusMutation({
-                            status: "MANUAL_REVIEW",
-                            note: "Moved to manual inspection by claims officer",
-                          })
-                        }
-                      >
-                        Manual review
-                      </button>
-                    </div>
-                  </div>
-                </section>
+              <div className="workspace-body">
+                {/* Left/Center Tab Content */}
+                <div className="workspace-main-col">
+                  {/* OVERVIEW TAB */}
+                  {reviewTab === "Overview" && (
+                    <>
+                      <div className="kpi-strip">
+                        <div className="kpi-card">
+                          <div className="kpi-icon is-purple">
+                            <WrenchIcon className="icon-sm" />
+                          </div>
+                          <div>
+                            <small>Estimated repair</small>
+                            <strong className="tabular">{formatInr(estimateTotal)}</strong>
+                          </div>
+                        </div>
+                        <div className="kpi-card">
+                          <div className="kpi-icon is-emerald">
+                            <ShieldIcon className="icon-sm" />
+                          </div>
+                          <div>
+                            <small>Insured value (IDV)</small>
+                            <strong className="tabular">{formatInr(c.idv_inr)}</strong>
+                          </div>
+                        </div>
+                        <div className="kpi-card">
+                          <div className="kpi-icon is-amber">
+                            <CameraIcon className="icon-sm" />
+                          </div>
+                          <div>
+                            <small>Evidence items</small>
+                            <strong>
+                              {detail.documents.length} docs · {detail.photos.length} photos
+                            </strong>
+                          </div>
+                        </div>
+                        <div className="kpi-card">
+                          <div className="kpi-icon is-indigo">
+                            <ClaimTypeIcon claimType={c.claim_type} className="icon-sm" />
+                          </div>
+                          <div>
+                            <small>Repair network</small>
+                            <strong>
+                              {c.garage_id
+                                ? c.garage_network
+                                  ? "Cashless"
+                                  : "Reimburse"
+                                : "Not selected"}
+                            </strong>
+                          </div>
+                        </div>
+                      </div>
 
-                {/* Overview & Side-by-Side Translation */}
-                <section className="detail-card summary-card">
-                  <div className="card-title">
-                    <h2>Incident overview &amp; statement</h2>
-                    <span>Reported {c.reported_at}</span>
-                  </div>
-                  <div className="overview-grid">
-                    <div>
-                      <small>Claim type</small>
-                      <b>{title(c.claim_type)}</b>
-                    </div>
-                    <div>
-                      <small>Incident date</small>
-                      <b>{c.incident_date}</b>
-                    </div>
-                    <div>
-                      <small>Vehicle</small>
-                      <b>{c.vehicle_make_model}</b>
-                    </div>
-                    <div>
-                      <small>Registration</small>
-                      <b>{c.vehicle_reg_no}</b>
-                    </div>
-                    <div>
-                      <small>Garage</small>
-                      <b>{c.garage_name || "Not selected"}</b>
-                    </div>
-                    <div>
-                      <small>Repair network</small>
-                      <b>
-                        {c.garage_id
-                          ? c.garage_network
-                            ? "Cashless network"
-                            : "Outside network (Reimburse)"
-                          : "Not selected"}
-                      </b>
-                    </div>
-                  </div>
+                      <section className="detail-card summary-card">
+                        <div className="card-title">
+                          <h2>Incident overview &amp; statement</h2>
+                          <span>Reported {c.reported_at}</span>
+                        </div>
+                        <div className="overview-grid">
+                          <div>
+                            <small>Claim type</small>
+                            <b>{title(c.claim_type)}</b>
+                          </div>
+                          <div>
+                            <small>Incident date</small>
+                            <b>{c.incident_date}</b>
+                          </div>
+                          <div>
+                            <small>Vehicle</small>
+                            <b>{c.vehicle_make_model}</b>
+                          </div>
+                          <div>
+                            <small>Registration</small>
+                            <b>{c.vehicle_reg_no}</b>
+                          </div>
+                          <div>
+                            <small>Garage</small>
+                            <b>{c.garage_name || "Not selected"}</b>
+                          </div>
+                          <div>
+                            <small>Repair network</small>
+                            <b>
+                              {c.garage_id
+                                ? c.garage_network
+                                  ? "Cashless network"
+                                  : "Outside network (Reimburse)"
+                                : "Not selected"}
+                            </b>
+                          </div>
+                        </div>
 
-                  <div className="description">
-                    {c.source_language && c.source_language !== "en" ||
-                    (c.english_translation &&
-                      c.original_description &&
-                      c.english_translation !== c.original_description) ? (
-                      <div className="translation-panel">
-                        <div className="translation-head">
-                          <span className="mt-badge">
-                            Machine Translation ·{" "}
-                            {LANG_LABELS[c.source_language] ?? String(c.source_language).toUpperCase()} → English
-                          </span>
+                        <div className="description">
+                          {(c.source_language && c.source_language !== "en") ||
+                          (c.english_translation &&
+                            c.original_description &&
+                            c.english_translation !== c.original_description) ? (
+                            <div className="translation-panel">
+                              <div className="translation-head">
+                                <span className="mt-badge">
+                                  Machine Translation ·{" "}
+                                  {LANG_LABELS[c.source_language] ??
+                                    String(c.source_language).toUpperCase()}{" "}
+                                  → English
+                                </span>
+                                <button
+                                  type="button"
+                                  className="ops-mini-btn"
+                                  disabled={translating}
+                                  onClick={() => void handleRetryTranslation()}
+                                >
+                                  {translating ? "Translating…" : "Retry translation"}
+                                </button>
+                              </div>
+
+                              <div className="bilingual-grid">
+                                <div className="bilingual-box is-english">
+                                  <small>English translation (Officer review copy)</small>
+                                  {c.translation_status === "SUCCESS" && c.english_translation ? (
+                                    <>
+                                      <p className="translated-text">{c.english_translation}</p>
+                                      {c.translation_warning && (
+                                        <div className="translation-warn-box" role="alert">
+                                          <strong>Check numbers against original</strong>
+                                          <span>{c.translation_warning}</span>
+                                        </div>
+                                      )}
+                                    </>
+                                  ) : c.translation_status === "PENDING" ? (
+                                    <div className="translation-warn-box" role="status">
+                                      <strong>Translation queued (PENDING)</strong>
+                                      <span>
+                                        Background translation job is running. Refresh shortly or
+                                        review the original statement.
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <div className="translation-warn-box" role="status">
+                                      <strong>
+                                        {c.translation_status === "UNAVAILABLE"
+                                          ? "Translation unavailable"
+                                          : "Translation failed"}
+                                      </strong>
+                                      <span>
+                                        {c.translation_error ||
+                                          "English translation unavailable. Review original native statement beside this card or retry."}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="bilingual-box is-native">
+                                  <small>
+                                    Original native statement (
+                                    {LANG_LABELS[c.source_language] ?? c.source_language})
+                                  </small>
+                                  <p lang={c.source_language}>
+                                    {c.original_description || c.description}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <small className="mt-disclaimer">
+                                Machine translation is shown strictly for officer readability and
+                                never triggers automated claim decisions.
+                              </small>
+                            </div>
+                          ) : (
+                            <>
+                              <small>Customer incident description (English)</small>
+                              <p>{c.description}</p>
+                            </>
+                          )}
+
+                          {(() => {
+                            const areas = parseDamagedAreas(c);
+                            if (areas.length === 0) return null;
+                            return (
+                              <div className="ops-damage-tags">
+                                <small>Customer-selected damaged areas ({areas.length}):</small>
+                                <div>
+                                  {areas.map((a) => (
+                                    <span key={a} className="ops-damage-pill">
+                                      {a}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      </section>
+
+                      {missingDocs.length > 0 && (
+                        <section className="detail-card overview-ev-banner">
+                          <div>
+                            <strong>
+                              {missingDocs.length} required evidence item
+                              {missingDocs.length === 1 ? "" : "s"} missing
+                            </strong>
+                            <p>{formatMissingSummary(missingDocs)}</p>
+                          </div>
                           <button
                             type="button"
-                            className="ops-mini-btn"
-                            disabled={translating}
-                            onClick={() => void handleRetryTranslation()}
+                            className="ev-soft-purple-btn"
+                            onClick={() => setReviewTab("Evidence")}
                           >
-                            {translating ? "Translating…" : "Retry translation"}
+                            Review evidence →
                           </button>
+                        </section>
+                      )}
+                    </>
+                  )}
+
+                  {/* EVIDENCE TAB */}
+                  {reviewTab === "Evidence" && (
+                    <EvidenceReviewSection
+                      claimId={c.claim_id}
+                      photos={detail.photos}
+                      documents={detail.documents}
+                      requiredDocuments={detail.required_documents}
+                      missingDocuments={detail.missing_documents}
+                      saving={saving}
+                      externalRequestTrigger={evidenceRequestTrigger}
+                      onInspectPhoto={(idx) => setPhotoModalIndex(idx)}
+                      onValidatePhoto={handleValidatePhoto}
+                      onValidateDocument={handleValidateDocument}
+                      onSubmitDocumentRequest={handleEvidenceDocumentRequest}
+                    />
+                  )}
+
+                  {/* ESTIMATE TAB */}
+                  {reviewTab === "Estimate" && (
+                    <section className="detail-card">
+                      <div className="card-title">
+                        <div>
+                          <h2>Repair estimate</h2>
+                          <span className="est-subcopy">
+                            {detail.estimate_items.length} line item
+                            {detail.estimate_items.length === 1 ? "" : "s"} · Audited on change
+                          </span>
                         </div>
-
-                        <div className="bilingual-grid">
-                          <div className="bilingual-box is-english">
-                            <small>English translation (Officer review copy)</small>
-                            {c.translation_status === "SUCCESS" && c.english_translation ? (
-                              <>
-                                <p className="translated-text">{c.english_translation}</p>
-                                {c.translation_warning && (
-                                  <div className="translation-warn-box" role="alert">
-                                    <strong>Check numbers against original</strong>
-                                    <span>{c.translation_warning}</span>
-                                  </div>
-                                )}
-                              </>
-                            ) : c.translation_status === "PENDING" ? (
-                              <div className="translation-warn-box" role="status">
-                                <strong>Translation queued (PENDING)</strong>
-                                <span>
-                                  Background translation job is running. Refresh shortly or review the original statement.
-                                </span>
-                              </div>
-                            ) : (
-                              <div className="translation-warn-box" role="status">
-                                <strong>
-                                  {c.translation_status === "UNAVAILABLE"
-                                    ? "Translation unavailable (not approved or unconfigured)"
-                                    : "Translation failed"}
-                                </strong>
-                                <span>
-                                  {c.translation_error ||
-                                    "English translation unavailable. Review original native statement beside this card or retry."}
-                                </span>
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="bilingual-box is-native">
-                            <small>
-                              Original native statement ({LANG_LABELS[c.source_language] ?? c.source_language})
-                            </small>
-                            <p lang={c.source_language}>
-                              {c.original_description || c.description}
-                            </p>
-                          </div>
-                        </div>
-
-                        <small className="mt-disclaimer">
-                          Machine translation is shown strictly for officer readability and never triggers automated claim decisions.
-                        </small>
+                        <span className="est-total-pill tabular">
+                          Total {formatInr(estimateTotal)}
+                        </span>
                       </div>
-                    ) : (
-                      <>
-                        <small>Customer incident description (English)</small>
-                        <p>{c.description}</p>
-                      </>
-                    )}
 
-                    {(() => {
-                      const areas = parseDamagedAreas(c);
-                      if (areas.length === 0) return null;
-                      return (
-                        <div className="ops-damage-tags">
-                          <small>Customer-selected damaged areas ({areas.length}):</small>
-                          <div>
-                            {areas.map((a) => (
-                              <span key={a} className="ops-damage-pill">
-                                {a}
+                      {detail.estimate_items.length > 0 ? (
+                        <div className="estimate-table">
+                          <div className="estimate-line head">
+                            <span>Item</span>
+                            <span>Part type</span>
+                            <span style={{ textAlign: "right" }}>Amount</span>
+                            <span>Actions</span>
+                          </div>
+                          {detail.estimate_items.map((x) => (
+                            <div className="estimate-line" key={x.id}>
+                              <span className="est-item-name">{x.item}</span>
+                              <span>
+                                <em className={`part-pill part-${x.part_type}`}>
+                                  {title(x.part_type)}
+                                </em>
                               </span>
+                              <b className="tabular">{formatInr(x.amount_inr)}</b>
+                              <span className="est-row-actions">
+                                <button
+                                  type="button"
+                                  className="ops-mini-btn"
+                                  disabled={saving}
+                                  onClick={() => {
+                                    setEditingEstimateId(x.id);
+                                    setEstItem(x.item);
+                                    setEstPart(x.part_type);
+                                    setEstAmount(String(x.amount_inr));
+                                    setEstReason("");
+                                  }}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ops-mini-btn is-danger"
+                                  disabled={saving}
+                                  onClick={() => handleRemoveEstimate(x)}
+                                >
+                                  Del
+                                </button>
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="ev-empty-drop">
+                          <strong>No estimate lines entered yet</strong>
+                          <span>Add parts or labour below to record a repair estimate.</span>
+                        </div>
+                      )}
+
+                      <form className="estimate-editor-form" onSubmit={handleEstimateSubmit}>
+                        <div className="est-form-grid">
+                          <input
+                            type="text"
+                            aria-label="Estimate item name"
+                            value={estItem}
+                            onChange={(e) => setEstItem(e.target.value)}
+                            placeholder="Part or labour item"
+                            maxLength={160}
+                          />
+                          <select
+                            aria-label="Estimate part type"
+                            value={estPart}
+                            onChange={(e) => setEstPart(e.target.value as PartType)}
+                          >
+                            {PART_TYPES.map((pt) => (
+                              <option key={pt} value={pt}>
+                                {title(pt)}
+                              </option>
                             ))}
+                          </select>
+                          <div className="inr-input-wrap">
+                            <span>₹</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              aria-label="Estimate amount INR"
+                              value={estAmount}
+                              onChange={(e) => setEstAmount(e.target.value)}
+                              placeholder="Amount"
+                            />
                           </div>
                         </div>
-                      );
-                    })()}
-                  </div>
-                </section>
-
-                {/* Policy & Vehicle */}
-                <section className="detail-card">
-                  <h2>Policy &amp; vehicle coverage</h2>
-                  <div className="overview-grid">
-                    <div>
-                      <small>Policyholder</small>
-                      <b>
-                        {c.holder_first_name} ({c.policy_city})
-                      </b>
-                    </div>
-                    <div>
-                      <small>Policy period</small>
-                      <b>
-                        {c.start_date} — {c.end_date}
-                      </b>
-                    </div>
-                    <div>
-                      <small>Insured value (IDV)</small>
-                      <b>{formatInr(c.idv_inr)}</b>
-                    </div>
-                    <div>
-                      <small>Zero depreciation</small>
-                      <b>{c.zero_dep_addon ? "Included" : "Not included"}</b>
-                    </div>
-                    <div>
-                      <small>NCB / Base OD</small>
-                      <b>
-                        {c.ncb_percent}% · {formatInr(c.base_od_premium_inr)}
-                      </b>
-                    </div>
-                    <div>
-                      <small>First registration</small>
-                      <b>{c.vehicle_first_reg_date}</b>
-                    </div>
-                  </div>
-                </section>
-
-                {/* Declarations & Risk Signals */}
-                <section className={`detail-card ${hasExclusionSignal ? "warn-card" : ""}`}>
-                  <div className="card-title">
-                    <h2>Declarations &amp; exclusions</h2>
-                    {hasExclusionSignal && <span className="risk-pill">Exclusion flag</span>}
-                  </div>
-                  <div className="overview-grid">
-                    <div>
-                      <small>Declared cause</small>
-                      <b>{title(c.cause)}</b>
-                    </div>
-                    <div>
-                      <small>Valid driving licence</small>
-                      <b className={!c.driver_had_valid_licence ? "text-danger" : ""}>
-                        {c.driver_had_valid_licence ? "Yes" : "No (Exclusion)"}
-                      </b>
-                    </div>
-                    <div>
-                      <small>Alcohol / drugs</small>
-                      <b className={c.alcohol_involved ? "text-danger" : ""}>
-                        {c.alcohol_involved ? "Yes (Exclusion)" : "No"}
-                      </b>
-                    </div>
-                    <div>
-                      <small>Commercial use</small>
-                      <b className={c.commercial_use ? "text-danger" : ""}>
-                        {c.commercial_use ? "Yes (Exclusion)" : "No"}
-                      </b>
-                    </div>
-                    <div>
-                      <small>Reminders sent</small>
-                      <b>{c.reminders_sent ?? 0}</b>
-                    </div>
-                    <div>
-                      <small>Approved amount</small>
-                      <b>
-                        {c.approved_amount_inr !== null && c.approved_amount_inr !== undefined
-                          ? formatInr(c.approved_amount_inr)
-                          : "—"}
-                      </b>
-                    </div>
-                  </div>
-                </section>
-
-                <div id="evidence-review-section" className="evidence-review-span">
-                  <EvidenceReviewSection
-                    claimId={c.claim_id}
-                    photos={detail.photos}
-                    documents={detail.documents}
-                    requiredDocuments={detail.required_documents}
-                    missingDocuments={detail.missing_documents}
-                    saving={saving}
-                    onInspectPhoto={(idx) => setPhotoModalIndex(idx)}
-                    onValidatePhoto={handleValidatePhoto}
-                    onValidateDocument={handleValidateDocument}
-                    onSubmitDocumentRequest={handleEvidenceDocumentRequest}
-                  />
-                </div>
-
-                {/* Officer Repair Estimate Entry / Update & Audit */}
-                <section className="detail-card">
-                  <div className="card-title">
-                    <h2>Repair estimate (Officer editable)</h2>
-                    <span>
-                      {detail.estimate_items.length} lines · Total {formatInr(estimateTotal)}
-                    </span>
-                  </div>
-
-                  {detail.estimate_items.length > 0 ? (
-                    <div className="estimate-table">
-                      <div className="estimate-line head">
-                        <span>Item</span>
-                        <span>Part</span>
-                        <span>Amount</span>
-                        <span>Actions</span>
-                      </div>
-                      {detail.estimate_items.map((x) => (
-                        <div className="estimate-line" key={x.id}>
-                          <span>{x.item}</span>
-                          <span>{title(x.part_type)}</span>
-                          <b>{formatInr(x.amount_inr)}</b>
-                          <span className="est-row-actions">
+                        <div className="est-reason-row">
+                          <input
+                            type="text"
+                            aria-label="Estimate audit reason"
+                            value={estReason}
+                            onChange={(e) => setEstReason(e.target.value)}
+                            placeholder="Audit reason (optional, e.g. Workshop verification)"
+                            maxLength={300}
+                          />
+                          <button
+                            type="submit"
+                            className="ops-primary"
+                            disabled={saving || !estItem.trim()}
+                          >
+                            {saving
+                              ? "Saving…"
+                              : editingEstimateId !== null
+                                ? "Save line"
+                                : "Add line"}
+                          </button>
+                          {editingEstimateId !== null && (
                             <button
                               type="button"
                               className="ops-mini-btn"
-                              disabled={saving}
                               onClick={() => {
-                                setEditingEstimateId(x.id);
-                                setEstItem(x.item);
-                                setEstPart(x.part_type);
-                                setEstAmount(String(x.amount_inr));
+                                setEditingEstimateId(null);
+                                setEstItem("");
+                                setEstAmount("");
                                 setEstReason("");
                               }}
                             >
-                              Edit
+                              Cancel
+                            </button>
+                          )}
+                        </div>
+                      </form>
+                    </section>
+                  )}
+
+                  {/* POLICY TAB */}
+                  {reviewTab === "Policy" && (
+                    <div className="policy-stack">
+                      <section className="detail-card">
+                        <div className="card-title">
+                          <h2>Policy &amp; vehicle coverage</h2>
+                          <span className={`addon-pill ${c.zero_dep_addon ? "is-yes" : ""}`}>
+                            {c.zero_dep_addon ? "Zero Dep Active" : "Standard Depreciation"}
+                          </span>
+                        </div>
+                        <div className="overview-grid">
+                          <div>
+                            <small>Policyholder</small>
+                            <b>
+                              {c.holder_first_name} ({c.policy_city})
+                            </b>
+                          </div>
+                          <div>
+                            <small>Policy period</small>
+                            <b>
+                              {c.start_date} — {c.end_date}
+                            </b>
+                          </div>
+                          <div>
+                            <small>Insured value (IDV)</small>
+                            <b className="tabular">{formatInr(c.idv_inr)}</b>
+                          </div>
+                          <div>
+                            <small>Zero depreciation</small>
+                            <b>{c.zero_dep_addon ? "Included" : "Not included"}</b>
+                          </div>
+                          <div>
+                            <small>NCB / Base OD</small>
+                            <b className="tabular">
+                              {c.ncb_percent}% · {formatInr(c.base_od_premium_inr)}
+                            </b>
+                          </div>
+                          <div>
+                            <small>First registration</small>
+                            <b>{c.vehicle_first_reg_date}</b>
+                          </div>
+                        </div>
+                      </section>
+
+                      <section className={`detail-card ${hasExclusionSignal ? "warn-card" : ""}`}>
+                        <div className="card-title">
+                          <h2>Declarations &amp; exclusions</h2>
+                          {hasExclusionSignal ? (
+                            <span className="risk-pill">Exclusion flag</span>
+                          ) : (
+                            <span className="ok-pill">No exclusions triggered</span>
+                          )}
+                        </div>
+                        <div className="overview-grid">
+                          <div>
+                            <small>Declared cause</small>
+                            <b>{title(c.cause)}</b>
+                          </div>
+                          <div>
+                            <small>Valid driving licence</small>
+                            <b className={!c.driver_had_valid_licence ? "text-danger" : "text-ok"}>
+                              {c.driver_had_valid_licence ? "Yes" : "No (Exclusion)"}
+                            </b>
+                          </div>
+                          <div>
+                            <small>Alcohol / drugs</small>
+                            <b className={c.alcohol_involved ? "text-danger" : "text-ok"}>
+                              {c.alcohol_involved ? "Yes (Exclusion)" : "No"}
+                            </b>
+                          </div>
+                          <div>
+                            <small>Commercial use</small>
+                            <b className={c.commercial_use ? "text-danger" : "text-ok"}>
+                              {c.commercial_use ? "Yes (Exclusion)" : "No"}
+                            </b>
+                          </div>
+                          <div>
+                            <small>Reminders sent</small>
+                            <b>{c.reminders_sent ?? 0}</b>
+                          </div>
+                          <div>
+                            <small>Approved amount</small>
+                            <b className="tabular">
+                              {c.approved_amount_inr !== null && c.approved_amount_inr !== undefined
+                                ? formatInr(c.approved_amount_inr)
+                                : "—"}
+                            </b>
+                          </div>
+                        </div>
+                      </section>
+                    </div>
+                  )}
+
+                  {/* ACTIVITY TAB */}
+                  {reviewTab === "Activity" && (
+                    <div className="activity-stack">
+                      <section className="detail-card history-card">
+                        <div className="card-title">
+                          <h2>Claim history &amp; audit trail</h2>
+                          <div className="tab-pills" role="tablist">
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={timelineTab === "history"}
+                              className={`q-chip ${timelineTab === "history" ? "active" : ""}`}
+                              onClick={() => setTimelineTab("history")}
+                            >
+                              Timeline ({detail.history.length})
                             </button>
                             <button
                               type="button"
-                              className="ops-mini-btn is-danger"
-                              disabled={saving}
-                              onClick={() => handleRemoveEstimate(x)}
+                              role="tab"
+                              aria-selected={timelineTab === "audit"}
+                              className={`q-chip ${timelineTab === "audit" ? "active" : ""}`}
+                              onClick={() => setTimelineTab("audit")}
                             >
-                              Del
+                              Audit log ({detail.audit_trail.length})
                             </button>
-                          </span>
+                          </div>
                         </div>
-                      ))}
+
+                        {timelineTab === "history" ? (
+                          <div className="timeline-list">
+                            {detail.history.map((h, i) => (
+                              <div className="history-item" key={i}>
+                                <span className="timeline-track">
+                                  <i />
+                                </span>
+                                <div className="timeline-content">
+                                  <b>{title(h.to_status)}</b>
+                                  <span>{h.note || "Status recorded"}</span>
+                                  {h.customer_message && (
+                                    <span className="hist-cust-pill">
+                                      Customer saw: {h.customer_message}
+                                    </span>
+                                  )}
+                                  <small>
+                                    {h.changed_at} · {h.actor}
+                                  </small>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="timeline-list">
+                            {detail.audit_trail.length ? (
+                              detail.audit_trail.map((a) => (
+                                <div className="history-item" key={a.id}>
+                                  <span className="timeline-track">
+                                    <i className="audit-dot" />
+                                  </span>
+                                  <div className="timeline-content">
+                                    <b>{title(a.action)}</b>
+                                    <span>{a.payload ? JSON.stringify(a.payload) : "—"}</span>
+                                    <small>
+                                      {a.at} · {a.actor}
+                                    </small>
+                                  </div>
+                                </div>
+                              ))
+                            ) : (
+                              <p className="subtle">No post-seed audit entries yet.</p>
+                            )}
+                          </div>
+                        )}
+                      </section>
+
+                      <section className="detail-card">
+                        <h2>Officer notes &amp; customer messages</h2>
+                        <form className="customer-msg-form" onSubmit={handleSendCustomerMessage}>
+                          <label>
+                            Send message to customer tracking view
+                            <div className="customer-msg-row">
+                              <input
+                                type="text"
+                                value={customerMsgInput}
+                                onChange={(e) => setCustomerMsgInput(e.target.value)}
+                                placeholder="Write an update visible to the customer..."
+                              />
+                              <button
+                                type="submit"
+                                className="ops-primary"
+                                disabled={saving || !customerMsgInput.trim()}
+                              >
+                                Send update
+                              </button>
+                            </div>
+                          </label>
+                        </form>
+
+                        <div className="separated-notes-grid">
+                          <div className="notes-col is-internal">
+                            <h3>Internal notes ({internalNotes.length})</h3>
+                            {internalNotes.length ? (
+                              internalNotes.map((n) => (
+                                <article key={n.id}>
+                                  <p>{n.note}</p>
+                                  <small>
+                                    {n.created_at} · {n.author || "officer"} · Internal only
+                                  </small>
+                                </article>
+                              ))
+                            ) : (
+                              <p className="subtle">No internal notes recorded.</p>
+                            )}
+                          </div>
+
+                          <div className="notes-col is-customer">
+                            <h3>Customer-visible messages ({customerMessages.length})</h3>
+                            {customerMessages.length ? (
+                              customerMessages.map((n) => (
+                                <article key={n.id}>
+                                  <p>{n.note}</p>
+                                  <small>
+                                    {n.created_at} · {n.author || "officer"} · Visible to customer
+                                  </small>
+                                </article>
+                              ))
+                            ) : (
+                              <p className="subtle">No customer messages sent yet.</p>
+                            )}
+                          </div>
+                        </div>
+                      </section>
+                    </div>
+                  )}
+                </div>
+
+                {/* Right Review Actions Card */}
+                <aside className="review-actions-card" aria-label="Review actions">
+                  <div className="review-actions-head">
+                    <div>
+                      <h2>Review actions</h2>
+                      <span>
+                        {missingDocs.length > 0 ? "Required attention" : "Checklist complete"}
+                      </span>
+                    </div>
+                  </div>
+
+                  {missingDocs.length > 0 ? (
+                    <div className="attention-callout is-warning">
+                      <div className="attention-title-row">
+                        <AlertIcon className="icon-xs" />
+                        <strong>
+                          {missingDocs.length} item{missingDocs.length === 1 ? "" : "s"} missing
+                        </strong>
+                      </div>
+                      <span>{formatMissingSummary(missingDocs)}</span>
                     </div>
                   ) : (
-                    <p className="subtle">No estimate lines entered yet.</p>
+                    <div className="attention-callout is-ok">
+                      <div className="attention-title-row">
+                        <CheckCircleIcon className="icon-xs" />
+                        <strong>All items present</strong>
+                      </div>
+                      <span>Required evidence submitted</span>
+                    </div>
                   )}
 
-                  <form className="estimate-editor-form" onSubmit={handleEstimateSubmit}>
-                    <div className="est-form-grid">
-                      <input
-                        type="text"
-                        aria-label="Estimate item name"
-                        value={estItem}
-                        onChange={(e) => setEstItem(e.target.value)}
-                        placeholder="Part or labour item"
-                        maxLength={160}
-                      />
-                      <select
-                        aria-label="Estimate part type"
-                        value={estPart}
-                        onChange={(e) => setEstPart(e.target.value as PartType)}
-                      >
-                        {PART_TYPES.map((pt) => (
-                          <option key={pt} value={pt}>
-                            {title(pt)}
-                          </option>
-                        ))}
-                      </select>
-                      <input
-                        type="number"
-                        min={0}
-                        step={1}
-                        aria-label="Estimate amount INR"
-                        value={estAmount}
-                        onChange={(e) => setEstAmount(e.target.value)}
-                        placeholder="Amount ₹"
-                      />
-                    </div>
-                    <div className="est-reason-row">
-                      <input
-                        type="text"
-                        aria-label="Estimate audit reason"
-                        value={estReason}
-                        onChange={(e) => setEstReason(e.target.value)}
-                        placeholder="Audit reason (optional, e.g. Workshop verification)"
-                        maxLength={300}
-                      />
-                      <button type="submit" className="ops-primary" disabled={saving || !estItem.trim()}>
-                        {saving
-                          ? "Saving…"
-                          : editingEstimateId !== null
-                            ? "Save line"
-                            : "Add line"}
-                      </button>
-                      {editingEstimateId !== null && (
-                        <button
-                          type="button"
-                          className="ops-mini-btn"
-                          onClick={() => {
-                            setEditingEstimateId(null);
-                            setEstItem("");
-                            setEstAmount("");
-                            setEstReason("");
-                          }}
-                        >
-                          Cancel
-                        </button>
-                      )}
-                    </div>
-                  </form>
-                </section>
-
-                {/* Officer Status Decision & Separated Internal vs Customer Messages */}
-                <section className="detail-card action-card">
-                  <h2>Officer status &amp; communications</h2>
-                  <form className="action-form" onSubmit={handleStatusSubmit}>
-                    <div className="quick-status-row" role="group" aria-label="Quick status presets">
-                      {(["DOCS_PENDING", "MANUAL_REVIEW", "SENIOR_REVIEW", "APPROVED", "REJECTED"] as const).map(
-                        (preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            className={`q-chip ${nextStatus === preset ? "active" : ""}`}
-                            onClick={() => setNextStatus(preset)}
-                          >
-                            {title(preset)}
-                          </button>
-                        ),
-                      )}
-                    </div>
-                    <label>
-                      Target claim status
-                      <select
-                        disabled={saving}
-                        value={nextStatus}
-                        onChange={(e) => setNextStatus(e.target.value)}
-                      >
-                        {STATUSES.map((s) => (
-                          <option key={s} value={s}>
-                            {title(s)}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label>
-                      {nextStatus === "REJECTED"
-                        ? "Audit reason (required for rejection)"
-                        : "Internal audit reason (recorded in history & audit log)"}
-                      <input
-                        type="text"
-                        value={statusReason}
-                        onChange={(e) => setStatusReason(e.target.value)}
-                        placeholder="e.g. Verified RC, licence, and garage estimate"
-                      />
-                    </label>
-                    <label>
-                      Optional customer-facing status note
-                      <input
-                        type="text"
-                        value={statusCustomerMsg}
-                        onChange={(e) => setStatusCustomerMsg(e.target.value)}
-                        placeholder="Shown on customer tracking (leave blank for standard update)"
-                      />
-                    </label>
+                  <div className="review-action-buttons">
                     <button
-                      type="submit"
-                      className={`ops-primary ${nextStatus === "REJECTED" ? "ops-danger" : ""}`}
-                      disabled={saving || !nextStatus}
+                      type="button"
+                      className="action-btn-primary"
+                      disabled={saving}
+                      onClick={triggerRequestEvidence}
                     >
-                      {saving ? "Saving…" : `Apply: ${title(nextStatus || c.status)}`}
+                      Request evidence
                     </button>
-                  </form>
+                    <button
+                      type="button"
+                      className="action-btn-outline"
+                      disabled={saving || c.status === "MANUAL_REVIEW"}
+                      onClick={() =>
+                        void performStatusMutation({
+                          status: "MANUAL_REVIEW",
+                          note: "Moved to manual inspection by claims officer",
+                        })
+                      }
+                    >
+                      Manual review
+                    </button>
+                    <button
+                      type="button"
+                      className="action-btn-outline"
+                      disabled={saving || c.status === "SENIOR_REVIEW"}
+                      onClick={handleEscalateSenior}
+                    >
+                      Escalate to senior
+                    </button>
+                  </div>
 
-                  <div className="comms-column">
-                    <div className="note-mode-tabs" role="tablist" aria-label="Message visibility">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={noteMode === "internal"}
-                        className={`note-mode-btn ${noteMode === "internal" ? "is-internal active" : ""}`}
-                        onClick={() => setNoteMode("internal")}
-                      >
-                        Internal note (Private)
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={noteMode === "customer"}
-                        className={`note-mode-btn ${noteMode === "customer" ? "is-customer active" : ""}`}
-                        onClick={() => setNoteMode("customer")}
-                      >
-                        Customer message (Public)
-                      </button>
+                  <form className="internal-note-box" onSubmit={handleSaveInternalNote}>
+                    <div className="internal-note-label-row">
+                      <label htmlFor="officer-internal-note">Internal note</label>
+                      <small>Private</small>
                     </div>
-
-                    <form className="action-form" onSubmit={handleAddNote}>
-                      <label>
-                        {noteMode === "internal"
-                          ? "Private internal note — NEVER visible to customer"
-                          : "Customer update — displayed on customer tracking screen"}
-                        <textarea
-                          rows={3}
-                          value={noteInput}
-                          onChange={(e) => setNoteInput(e.target.value)}
-                          placeholder={
-                            noteMode === "internal"
-                              ? "Add investigation findings, fraud checks, or handoff notes"
-                              : "Write a clear update or document instruction for the policyholder"
-                          }
-                        />
-                      </label>
+                    <textarea
+                      id="officer-internal-note"
+                      rows={3}
+                      value={noteInput}
+                      onChange={(e) => setNoteInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && noteInput.trim()) {
+                          e.preventDefault();
+                          void handleSaveInternalNote();
+                        }
+                      }}
+                      placeholder="Add review remarks..."
+                    />
+                    <div className="internal-note-actions">
+                      <span className="note-hint">Ctrl+Enter</span>
                       <button
                         type="submit"
-                        className={`ops-primary ${noteMode === "internal" ? "ops-secondary" : ""}`}
+                        className="save-note-link"
                         disabled={saving || !noteInput.trim()}
                       >
-                        {saving
-                          ? "Sending…"
-                          : noteMode === "customer"
-                            ? "Post customer message"
-                            : "Save internal note"}
-                      </button>
-                    </form>
-                  </div>
-
-                  <div className="separated-notes-grid">
-                      <div className="notes-col is-internal">
-                        <h3>Internal notes ({internalNotes.length})</h3>
-                        {internalNotes.length ? (
-                          internalNotes.map((n) => (
-                            <article key={n.id}>
-                              <p>{n.note}</p>
-                              <small>
-                                {n.created_at} · {n.author || "officer"} · Internal only
-                              </small>
-                            </article>
-                          ))
-                        ) : (
-                          <p className="subtle">No internal notes recorded.</p>
-                        )}
-                      </div>
-
-                      <div className="notes-col is-customer">
-                        <h3>Customer-visible messages ({customerMessages.length})</h3>
-                        {customerMessages.length ? (
-                          customerMessages.map((n) => (
-                            <article key={n.id}>
-                              <p>{n.note}</p>
-                              <small>
-                                {n.created_at} · {n.author || "officer"} · Visible to customer
-                              </small>
-                            </article>
-                          ))
-                        ) : (
-                          <p className="subtle">No customer messages sent yet.</p>
-                        )}
-                      </div>
-                  </div>
-                </section>
-
-                {/* Timeline & Audit Trail */}
-                <section className="detail-card history-card">
-                  <div className="card-title">
-                    <h2>Claim history &amp; audit trail</h2>
-                    <div className="tab-pills" role="tablist">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={timelineTab === "history"}
-                        className={`q-chip ${timelineTab === "history" ? "active" : ""}`}
-                        onClick={() => setTimelineTab("history")}
-                      >
-                        Timeline ({detail.history.length})
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={timelineTab === "audit"}
-                        className={`q-chip ${timelineTab === "audit" ? "active" : ""}`}
-                        onClick={() => setTimelineTab("audit")}
-                      >
-                        Audit log ({detail.audit_trail.length})
+                        Save note
                       </button>
                     </div>
-                  </div>
+                  </form>
 
-                  {timelineTab === "history" ? (
-                    <div>
-                      {detail.history.map((h, i) => (
-                        <div className="history-item" key={i}>
-                          <i />
-                          <div>
-                            <b>{title(h.to_status)}</b>
-                            <span>{h.note || "Status recorded"}</span>
-                            {h.customer_message && (
-                              <span className="hist-cust-pill">
-                                Customer saw: {h.customer_message}
-                              </span>
-                            )}
-                            <small>
-                              {h.changed_at} · {h.actor}
-                            </small>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div>
-                      {detail.audit_trail.length ? (
-                        detail.audit_trail.map((a) => (
-                          <div className="history-item" key={a.id}>
-                            <i className="audit-dot" />
-                            <div>
-                              <b>{title(a.action)}</b>
-                              <span>{a.payload ? JSON.stringify(a.payload) : "—"}</span>
-                              <small>
-                                {a.at} · {a.actor}
-                              </small>
-                            </div>
-                          </div>
-                        ))
-                      ) : (
-                        <p className="subtle">No post-seed audit entries yet.</p>
-                      )}
+                  {latestInternalNote && (
+                    <div className="rail-latest-note">
+                      <div className="rail-latest-head">
+                        <span>Latest remark</span>
+                        <button
+                          type="button"
+                          className="rail-latest-link"
+                          onClick={() => setReviewTab("Activity")}
+                        >
+                          All ({internalNotes.length})
+                        </button>
+                      </div>
+                      <p>{latestInternalNote.note}</p>
                     </div>
                   )}
-                </section>
+                </aside>
               </div>
+
+              {/* Bottom persistent footer bar */}
+              <footer className="workspace-footer">
+                <div className="footer-status">
+                  <span className="footer-status-line">
+                    <i className={`footer-dot ${saving ? "is-saving" : ""}`} aria-hidden="true" />
+                    <strong>{saving ? "Saving changes..." : feedback || "Changes saved"}</strong>
+                  </span>
+                  <small>
+                    All review actions are recorded in the audit trail · Navigate with Alt + ↑ / ↓
+                  </small>
+                </div>
+
+                <button
+                  type="button"
+                  className="ops-primary footer-update-btn"
+                  disabled={saving}
+                  onClick={() => {
+                    setNextStatus(c.status);
+                    setUpdateModalOpen(true);
+                  }}
+                >
+                  Update claim
+                </button>
+              </footer>
             </>
           )}
         </section>
-      </main>
+      </div>
+
+      {/* Update Claim Status Modal */}
+      {updateModalOpen && c && (
+        <div
+          className="ops-confirm-backdrop"
+          role="presentation"
+          onClick={() => !saving && setUpdateModalOpen(false)}
+        >
+          <div
+            className="ops-confirm-dialog update-claim-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="update-claim-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="update-dialog-head">
+              <h2 id="update-claim-title">Update claim {c.claim_id}</h2>
+              <button
+                type="button"
+                className="lightbox-close-btn"
+                aria-label="Close update claim dialog"
+                onClick={() => setUpdateModalOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            <form className="action-form" onSubmit={handleStatusSubmit}>
+              <div className="quick-status-row" role="group" aria-label="Quick status presets">
+                {(
+                  [
+                    "DOCS_PENDING",
+                    "MANUAL_REVIEW",
+                    "SENIOR_REVIEW",
+                    "APPROVED",
+                    "REJECTED",
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={`q-chip ${nextStatus === preset ? "active" : ""}`}
+                    onClick={() => setNextStatus(preset)}
+                  >
+                    {title(preset)}
+                  </button>
+                ))}
+              </div>
+
+              <label className="modal-field">
+                Target claim status
+                <select
+                  disabled={saving}
+                  value={nextStatus}
+                  onChange={(e) => setNextStatus(e.target.value)}
+                >
+                  {STATUSES.map((s) => (
+                    <option key={s} value={s}>
+                      {title(s)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="modal-field">
+                {nextStatus === "REJECTED"
+                  ? "Audit reason (required for rejection)"
+                  : "Internal audit reason"}
+                <input
+                  type="text"
+                  value={statusReason}
+                  onChange={(e) => setStatusReason(e.target.value)}
+                  placeholder="e.g. Verified RC, licence, and garage estimate"
+                />
+              </label>
+
+              <label className="modal-field">
+                Optional customer-facing status note
+                <input
+                  type="text"
+                  value={statusCustomerMsg}
+                  onChange={(e) => setStatusCustomerMsg(e.target.value)}
+                  placeholder="Shown on customer tracking (leave blank for standard update)"
+                />
+              </label>
+
+              <div className="ops-confirm-actions">
+                <button
+                  type="button"
+                  className="ops-mini-btn"
+                  disabled={saving}
+                  onClick={() => setUpdateModalOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className={`ops-primary ${nextStatus === "REJECTED" ? "ops-danger" : ""}`}
+                  disabled={saving || !nextStatus}
+                >
+                  {saving ? "Saving…" : `Apply: ${title(nextStatus || c.status)}`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {photoModalIndex !== null && detail?.photos && (
         <PhotoInspectionModal

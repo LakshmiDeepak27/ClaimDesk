@@ -6,7 +6,10 @@ import {
   fetchCustomerClaim,
   fetchGarages,
   lookupPolicy,
+  submitCustomerNcbDecision,
+  uploadClaimDocumentFile,
   uploadSinglePhoto,
+  validateDocumentFile,
   validateImageFile,
 } from "./api";
 import { ClaimWizard } from "./components/ClaimWizard";
@@ -89,6 +92,7 @@ export default function App() {
     commercial_use: false,
   });
   const [docs, setDocs] = useState<DocType[]>([]);
+  const [pendingDocFiles, setPendingDocFiles] = useState<Partial<Record<DocType, File>>>({});
   const [photos, setPhotos] = useState<PendingPhoto[]>([]);
   const [estimate, setEstimate] = useState<EstimateLineInput[]>(initialEstimate);
   const [wizardError, setWizardError] = useState("");
@@ -209,6 +213,7 @@ export default function App() {
       commercial_use: false,
     });
     setDocs([]);
+    setPendingDocFiles({});
     setPhotos([]);
     setEstimate(initialEstimate());
     setWizardError("");
@@ -461,7 +466,9 @@ export default function App() {
       });
 
       const pendingBatch = [...photos];
+      const queuedDocEntries = Object.entries(pendingDocFiles) as Array<[DocType, File]>;
       setPhotos([]);
+      setPendingDocFiles({});
       clearNonSensitiveDraft();
       setDraft(null);
 
@@ -476,12 +483,31 @@ export default function App() {
         );
       }
 
+      const failedDocs: string[] = [];
+      for (const [docType, file] of queuedDocEntries) {
+        try {
+          await uploadClaimDocumentFile(
+            created.claim_id,
+            policy.policy_no,
+            policy.vehicle_reg_no,
+            docType,
+            file,
+          );
+        } catch {
+          failedDocs.push(docType);
+        }
+      }
+
       setActiveClaimId(created.claim_id);
       setPolicyNo(policy.policy_no);
       setRegNo(policy.vehicle_reg_no);
       setJustSubmitted(true);
       setFailedPhotos(failed);
-      setActionError("");
+      setActionError(
+        failedDocs.length > 0
+          ? `Claim created, but these document uploads need retry below: ${failedDocs.join(", ")}.`
+          : "",
+      );
       setActionSuccess("");
       setClaimDetail(null);
       setView("tracking");
@@ -560,6 +586,41 @@ export default function App() {
     try {
       await addCustomerDocuments(activeClaimId, policyNo, regNo, [doc]);
       setActionSuccess("Document recorded on your claim.");
+      await refreshTracking(activeClaimId, policyNo, regNo, true);
+    } catch (err) {
+      setActionError((err as Error).message);
+    }
+  };
+
+  const handleUploadDocFile = async (docType: DocType, file: File) => {
+    if (!activeClaimId) return;
+    const fileErr = validateDocumentFile(file);
+    if (fileErr) {
+      setActionError(fileErr);
+      return;
+    }
+    setActionError("");
+    setActionSuccess("");
+    try {
+      await uploadClaimDocumentFile(activeClaimId, policyNo, regNo, docType, file);
+      setActionSuccess(`Uploaded "${file.name}" (${docType.replaceAll("_", " ")}) — awaiting officer review.`);
+      await refreshTracking(activeClaimId, policyNo, regNo, true);
+    } catch (err) {
+      setActionError((err as Error).message);
+    }
+  };
+
+  const handleNcbDecision = async (decision: "proceed" | "withdraw") => {
+    if (!activeClaimId) return;
+    setActionError("");
+    setActionSuccess("");
+    try {
+      const updated = await submitCustomerNcbDecision(activeClaimId, policyNo, regNo, decision);
+      setActionSuccess(
+        updated.status === "MANUAL_REVIEW"
+          ? "Confirmed: your claim has been forwarded for manual review."
+          : "Claim withdrawn to preserve your No-Claim Bonus.",
+      );
       await refreshTracking(activeClaimId, policyNo, regNo, true);
     } catch (err) {
       setActionError((err as Error).message);
@@ -670,6 +731,7 @@ export default function App() {
           cause={cause}
           declarations={declarations}
           docs={docs}
+          pendingDocFiles={pendingDocFiles}
           photos={photos}
           estimate={estimate}
           error={wizardError}
@@ -703,6 +765,23 @@ export default function App() {
             setDocs((prev) =>
               prev.includes(doc) ? prev.filter((d) => d !== doc) : [...prev, doc],
             )
+          }
+          onAttachDocFile={(docType, file) => {
+            const err = validateDocumentFile(file);
+            if (err) {
+              setWizardError(err);
+              return;
+            }
+            setWizardError("");
+            setPendingDocFiles((prev) => ({ ...prev, [docType]: file }));
+            setDocs((prev) => (prev.includes(docType) ? prev : [...prev, docType]));
+          }}
+          onClearDocFile={(docType) =>
+            setPendingDocFiles((prev) => {
+              const next = { ...prev };
+              delete next[docType];
+              return next;
+            })
           }
           onAddPhotos={handleAddWizardPhotos}
           onRemovePhoto={handleRemoveWizardPhoto}
@@ -748,6 +827,8 @@ export default function App() {
           onUploadPhotos={(files) => void handleTrackingUploadPhotos(files)}
           onRetryFailedPhotos={() => void handleRetryFailedPhotos()}
           onAddDocument={handleAddDocument}
+          onUploadDocFile={handleUploadDocFile}
+          onNcbDecision={handleNcbDecision}
           onAddEstimate={handleAddEstimate}
           onBackHome={goHome}
           onOpenHelp={() => setHelpTopic("general")}

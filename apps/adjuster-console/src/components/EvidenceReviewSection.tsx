@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type {
   ClaimDocument,
   ClaimPhoto,
   DocType,
   EvidenceValidationStatus,
 } from "../api";
+import { AlertIcon, CameraIcon, CheckCircleIcon, GalleryIcon } from "./Icons";
 
 const ALL_DOC_TYPES: DocType[] = [
   "RC",
@@ -16,12 +17,12 @@ const ALL_DOC_TYPES: DocType[] = [
 ];
 
 const DOC_LABELS: Record<DocType, string> = {
-  RC: "RC (Registration Certificate)",
-  DRIVING_LICENCE: "Driving Licence",
-  REPAIR_ESTIMATE: "Repair Estimate",
-  PHOTOS: "Vehicle Damage Photos",
-  FIR: "Police FIR Copy",
-  BOTH_KEYS: "Both Vehicle Keys",
+  RC: "Registration certificate",
+  DRIVING_LICENCE: "Driving licence",
+  REPAIR_ESTIMATE: "Repair estimate",
+  PHOTOS: "Damage photographs",
+  FIR: "Police FIR copy",
+  BOTH_KEYS: "Both vehicle keys",
 };
 
 const VALIDATION_BUTTONS: Array<{
@@ -43,7 +44,10 @@ const FLAGGED_STATES = new Set<EvidenceValidationStatus>([
   "needs_reupload",
 ]);
 
-function formatValidationBadge(status: EvidenceValidationStatus): { label: string; cls: string } {
+function formatValidationBadge(
+  status: EvidenceValidationStatus,
+  hasFile: boolean,
+): { label: string; cls: string } {
   switch (status) {
     case "valid":
       return { label: "Verified", cls: "ev-valid" };
@@ -56,7 +60,7 @@ function formatValidationBadge(status: EvidenceValidationStatus): { label: strin
     case "needs_reupload":
       return { label: "Needs re-upload", cls: "ev-needs_reupload" };
     default:
-      return { label: "Uploaded · Unreviewed", cls: "ev-pending" };
+      return { label: hasFile ? "Uploaded" : "Declared", cls: "ev-pending" };
   }
 }
 
@@ -66,13 +70,14 @@ function formatBytes(sizeBytes?: number | null): string | null {
   return `${Math.max(1, Math.round(sizeBytes / 1024))} KB`;
 }
 
-interface EvidenceReviewSectionProps {
+export interface EvidenceReviewSectionProps {
   claimId: string;
   photos: ClaimPhoto[];
   documents: ClaimDocument[];
   requiredDocuments: DocType[];
   missingDocuments: DocType[];
   saving: boolean;
+  externalRequestTrigger?: { nonce: number; docs?: DocType[] } | null;
   onInspectPhoto: (index: number) => void;
   onValidatePhoto: (
     photoId: number,
@@ -98,6 +103,7 @@ export function EvidenceReviewSection({
   requiredDocuments,
   missingDocuments,
   saving,
+  externalRequestTrigger,
   onInspectPhoto,
   onValidatePhoto,
   onValidateDocument,
@@ -105,10 +111,12 @@ export function EvidenceReviewSection({
 }: EvidenceReviewSectionProps) {
   const [photoRemarks, setPhotoRemarks] = useState<Record<number, string>>({});
   const [docRemarks, setDocRemarks] = useState<Record<number, string>>({});
+  const [expandedDocType, setExpandedDocType] = useState<DocType | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [selectedRequestDocs, setSelectedRequestDocs] = useState<DocType[]>([]);
   const [customerRequestMsg, setCustomerRequestMsg] = useState("");
   const [internalRequestRemark, setInternalRequestRemark] = useState("");
+  const lastTriggerNonceRef = useRef<number | null>(null);
 
   useEffect(() => {
     const nextPhotoRemarks: Record<number, string> = {};
@@ -126,6 +134,7 @@ export function EvidenceReviewSection({
 
   useEffect(() => {
     setDrawerOpen(false);
+    setExpandedDocType(null);
     setSelectedRequestDocs(missingDocuments);
     setCustomerRequestMsg("");
     setInternalRequestRemark("");
@@ -142,7 +151,17 @@ export function EvidenceReviewSection({
     return Array.from(merged);
   }, [requiredDocuments, documents]);
 
-  const verifiedPhotoCount = photos.filter((p) => p.validation_status === "valid").length;
+  const requiredPresentCount = useMemo(() => {
+    const missingSet = new Set(missingDocuments);
+    return requiredDocuments.filter((d) => !missingSet.has(d)).length;
+  }, [requiredDocuments, missingDocuments]);
+
+  const requiredTotalCount = requiredDocuments.length || checklistOrder.length || 1;
+  const progressPct = Math.min(
+    100,
+    Math.max(0, Math.round((requiredPresentCount / requiredTotalCount) * 100)),
+  );
+
   const flaggedPhotoCount = photos.filter((p) => FLAGGED_STATES.has(p.validation_status)).length;
   const flaggedDocTypes = documents
     .filter((d) => FLAGGED_STATES.has(d.validation_status))
@@ -163,6 +182,22 @@ export function EvidenceReviewSection({
     const names = docs.map((d) => DOC_LABELS[d] ?? d).join(", ");
     return `Please upload clear copies of the following required items so we can continue your claim review: ${names}.`;
   };
+
+  useEffect(() => {
+    if (!externalRequestTrigger || externalRequestTrigger.nonce === lastTriggerNonceRef.current) {
+      return;
+    }
+    lastTriggerNonceRef.current = externalRequestTrigger.nonce;
+    const initial =
+      externalRequestTrigger.docs && externalRequestTrigger.docs.length > 0
+        ? externalRequestTrigger.docs
+        : attentionDocTypes.length > 0
+          ? attentionDocTypes
+          : missingDocuments;
+    setSelectedRequestDocs(initial);
+    setCustomerRequestMsg(buildSuggestedCustomerMessage(initial));
+    setDrawerOpen(true);
+  }, [externalRequestTrigger, attentionDocTypes, missingDocuments]);
 
   const addToRequestWorkflow = (docType: DocType, reasonHint?: string) => {
     setSelectedRequestDocs((prev) => {
@@ -193,26 +228,6 @@ export function EvidenceReviewSection({
     });
   };
 
-  const openAttentionRequest = () => {
-    const initial = attentionDocTypes.length > 0 ? attentionDocTypes : missingDocuments;
-    setSelectedRequestDocs(initial);
-    setCustomerRequestMsg(buildSuggestedCustomerMessage(initial));
-    const notes: string[] = [];
-    if (missingDocuments.length > 0) {
-      notes.push(`Missing at review: ${missingDocuments.join(", ")}`);
-    }
-    if (flaggedPhotoCount > 0) {
-      notes.push(`${flaggedPhotoCount} photo(s) flagged for clarity/re-upload`);
-    }
-    if (flaggedDocTypes.length > 0) {
-      notes.push(`Flagged documents: ${flaggedDocTypes.join(", ")}`);
-    }
-    if (notes.length > 0 && !internalRequestRemark.trim()) {
-      setInternalRequestRemark(notes.join(" · "));
-    }
-    setDrawerOpen(true);
-  };
-
   const handleRequestSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (saving) return;
@@ -233,79 +248,223 @@ export function EvidenceReviewSection({
   };
 
   return (
-    <section className="detail-card evidence-review-card" aria-label="Evidence review workspace">
-      {/* Section Header */}
-      <div className="evidence-review-header">
-        <div>
-          <span className="eyebrow">EVIDENCE VALIDATION</span>
-          <h2>Evidence review</h2>
-          <p className="evidence-summary-line">
-            <span>
-              <strong>{photos.length}</strong> photos ({verifiedPhotoCount} verified
-              {flaggedPhotoCount > 0 ? `, ${flaggedPhotoCount} flagged` : ""})
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              <strong>{checklistOrder.length - missingDocuments.length}</strong> /{" "}
-              {checklistOrder.length} documents present
-              {missingDocuments.length > 0 ? ` (${missingDocuments.length} missing)` : ""}
-            </span>
-          </p>
-        </div>
-
-        <div className="evidence-header-actions">
-          {attentionDocTypes.length > 0 && (
-            <button
-              type="button"
-              className="ops-action-pill is-active"
-              disabled={saving}
-              onClick={openAttentionRequest}
-            >
-              Request missing / unclear ({attentionDocTypes.length})
-            </button>
-          )}
-          <button
-            type="button"
-            className="ops-action-pill"
-            disabled={saving}
-            onClick={() => {
-              if (!drawerOpen && !customerRequestMsg.trim() && selectedRequestDocs.length > 0) {
-                setCustomerRequestMsg(buildSuggestedCustomerMessage(selectedRequestDocs));
-              }
-              setDrawerOpen((v) => !v);
-            }}
-          >
-            {drawerOpen ? "Close request composer" : "Open doc request"}
-          </button>
-        </div>
-      </div>
-
-      {/* Subsection 1: Uploaded Damage Photos */}
-      <div className="evidence-subsection">
-        <div className="subsection-head">
+    <div className="ev-stack" aria-label="Evidence review workspace">
+      {/* Card 1: Evidence review & required documents progress */}
+      <section className="detail-card ev-summary-card">
+        <div className="ev-card-head">
           <div>
-            <h3>Uploaded damage photos ({photos.length})</h3>
-            <small>Click thumbnail for zoom &amp; fullscreen inspection; validate each frame below.</small>
+            <h2>Evidence review</h2>
+            <p className="ev-card-sub">
+              Required documents · {requiredPresentCount} of {requiredDocuments.length} present
+            </p>
           </div>
-          {photos.length === 0 && (
+          <div className="ev-head-right">
+            <span className={`ev-pct-pill ${progressPct === 100 ? "is-complete" : ""}`}>
+              {progressPct}% complete
+            </span>
+            {attentionDocTypes.length > 0 && !drawerOpen && (
+              <button
+                type="button"
+                className="ev-text-btn"
+                onClick={() => {
+                  setSelectedRequestDocs(attentionDocTypes);
+                  setCustomerRequestMsg(buildSuggestedCustomerMessage(attentionDocTypes));
+                  setDrawerOpen(true);
+                }}
+              >
+                + Request ({attentionDocTypes.length})
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div
+          className="ev-progress-track"
+          role="progressbar"
+          aria-valuenow={requiredPresentCount}
+          aria-valuemin={0}
+          aria-valuemax={requiredDocuments.length || 1}
+          aria-label="Required documents progress"
+        >
+          <div
+            className={`ev-progress-fill ${progressPct === 100 ? "is-complete" : ""}`}
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+
+        <div className="ev-checklist">
+          {checklistOrder.map((docType) => {
+            const docRow = docByType.get(docType);
+            const isRequired = requiredDocuments.includes(docType);
+            const satisfiedByPhoto = docType === "PHOTOS" && photos.length > 0;
+            const isMissing = !docRow && !satisfiedByPhoto;
+            const isExpanded = expandedDocType === docType;
+            const isInRequest = selectedRequestDocs.includes(docType);
+
+            let badge = { label: "Missing", cls: "ev-missing" };
+            if (docRow) {
+              badge = formatValidationBadge(docRow.validation_status, Boolean(docRow.file_name));
+            } else if (satisfiedByPhoto) {
+              badge =
+                flaggedPhotoCount > 0
+                  ? { label: `${flaggedPhotoCount} flagged`, cls: "ev-unclear" }
+                  : { label: `${photos.length} uploaded`, cls: "ev-valid" };
+            }
+
+            const remarkDraft = docRow ? (docRemarks[docRow.id] ?? "") : "";
+            const remarkDirty = docRow
+              ? remarkDraft.trim() !== (docRow.review_remark ?? "").trim()
+              : false;
+            const docSize = docRow ? formatBytes(docRow.size_bytes) : null;
+
+            return (
+              <div
+                key={docType}
+                className={`ev-check-item ${isExpanded ? "is-open" : ""} ${isMissing ? "is-missing" : ""}`}
+              >
+                <div className="ev-check-row">
+                  <div className="ev-check-left">
+                    <span className={`ev-status-glyph ${badge.cls}`} aria-hidden="true">
+                      {badge.cls === "ev-valid" ? (
+                        <CheckCircleIcon className="icon-xs" />
+                      ) : badge.cls === "ev-missing" ||
+                        badge.cls === "ev-unclear" ||
+                        badge.cls === "ev-duplicate" ||
+                        badge.cls === "ev-irrelevant" ||
+                        badge.cls === "ev-needs_reupload" ? (
+                        <AlertIcon className="icon-xs" />
+                      ) : (
+                        <i className="ev-glyph-dot" />
+                      )}
+                    </span>
+                    <div className="ev-check-label-group">
+                      <div className="ev-check-title-line">
+                        <span className="ev-check-label">{DOC_LABELS[docType] ?? docType}</span>
+                        {isRequired && <span className="ev-req-chip">Required</span>}
+                      </div>
+                      {docRow?.file_name && (
+                        <small className="ev-check-file">
+                          {docRow.file_name}
+                          {docSize ? ` · ${docSize}` : ""}
+                        </small>
+                      )}
+                    </div>
+                  </div>
+                  <div className="ev-check-right">
+                    <span className={`ev-inline-status ${badge.cls}`}>{badge.label}</span>
+                    {docRow ? (
+                      <button
+                        type="button"
+                        className="ev-row-toggle"
+                        aria-expanded={isExpanded}
+                        onClick={() => setExpandedDocType(isExpanded ? null : docType)}
+                      >
+                        {isExpanded ? "Done" : "Review"}
+                      </button>
+                    ) : isMissing ? (
+                      <button
+                        type="button"
+                        className={`ev-row-toggle ${isInRequest ? "is-selected" : ""}`}
+                        onClick={() => addToRequestWorkflow(docType)}
+                      >
+                        {isInRequest ? "Queued" : "Request"}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {docRow && isExpanded && (
+                  <div className="ev-check-drawer">
+                    <div className="ev-validation-bar" role="group" aria-label={`Validate ${DOC_LABELS[docType]}`}>
+                      {VALIDATION_BUTTONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          disabled={saving}
+                          className={`ev-val-pill ev-${opt.value} ${docRow.validation_status === opt.value ? "is-selected" : ""}`}
+                          onClick={() => void onValidateDocument(docRow.id, opt.value, remarkDraft)}
+                        >
+                          {opt.shortLabel}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="ev-doc-remark-inline">
+                      <input
+                        type="text"
+                        aria-label={`Internal remark for ${DOC_LABELS[docType]}`}
+                        value={remarkDraft}
+                        onChange={(e) =>
+                          setDocRemarks((prev) => ({ ...prev, [docRow.id]: e.target.value }))
+                        }
+                        placeholder="Internal review remark (private)…"
+                        maxLength={500}
+                      />
+                      {remarkDirty && (
+                        <button
+                          type="button"
+                          className="ops-mini-btn is-active"
+                          disabled={saving}
+                          onClick={() =>
+                            void onValidateDocument(
+                              docRow.id,
+                              docRow.validation_status || "pending",
+                              remarkDraft,
+                            )
+                          }
+                        >
+                          Save
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`ev-request-chip ${isInRequest ? "is-added" : ""}`}
+                        onClick={() => addToRequestWorkflow(docType)}
+                      >
+                        {isInRequest ? "✓ In request" : "+ Request"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Card 2: Damage photographs */}
+      <section className="detail-card ev-photos-card">
+        <div className="ev-card-head">
+          <div>
+            <h2>Damage photographs</h2>
+            {photos.length > 0 && (
+              <p className="ev-card-sub">
+                {photos.length} uploaded · Click any photo to zoom and validate
+              </p>
+            )}
+          </div>
+          {photos.length > 0 && (
             <button
               type="button"
-              className="ops-mini-btn"
-              onClick={() => addToRequestWorkflow("PHOTOS", "No damage photos uploaded yet")}
+              className="ev-text-btn"
+              onClick={() => addToRequestWorkflow("PHOTOS", "Additional damage photos requested")}
             >
-              + Request damage photos
+              + Request more photos
             </button>
           )}
         </div>
 
         {photos.length === 0 ? (
-          <div className="evidence-empty-box">
-            <span>No damage photos have been uploaded on this claim.</span>
+          <div className="ev-empty-drop">
+            <div className="ev-empty-icon-ring" aria-hidden="true">
+              <GalleryIcon className="icon-md" />
+            </div>
+            <strong>No photographs uploaded</strong>
+            <span>Request damage evidence from customer</span>
           </div>
         ) : (
           <div className="ev-photo-review-grid">
             {photos.map((photo, idx) => {
-              const badge = formatValidationBadge(photo.validation_status);
+              const badge = formatValidationBadge(photo.validation_status, true);
               const isFlagged = FLAGGED_STATES.has(photo.validation_status);
               const sizeStr = formatBytes(photo.size_bytes);
               const remarkDraft = photoRemarks[photo.id] ?? "";
@@ -334,7 +493,7 @@ export function EvidenceReviewSection({
                       </div>
                       <small className="ev-meta-sub">
                         Uploaded {photo.uploaded_at}
-                        {sizeStr ? ` · ${sizeStr}` : ""} · {photo.mime_type}
+                        {sizeStr ? ` · ${sizeStr}` : ""}
                       </small>
                       {photo.reviewed_at && (
                         <small className="ev-reviewed-stamp">
@@ -366,7 +525,7 @@ export function EvidenceReviewSection({
                       onChange={(e) =>
                         setPhotoRemarks((prev) => ({ ...prev, [photo.id]: e.target.value }))
                       }
-                      placeholder="Internal review remark (private, e.g. blur/glare/duplicate)"
+                      placeholder="Internal review remark (private)"
                       maxLength={500}
                     />
                     {remarkDirty && (
@@ -382,7 +541,7 @@ export function EvidenceReviewSection({
                           )
                         }
                       >
-                        Save remark
+                        Save
                       </button>
                     )}
                     {isFlagged && (
@@ -396,7 +555,7 @@ export function EvidenceReviewSection({
                           )
                         }
                       >
-                        {selectedRequestDocs.includes("PHOTOS") ? "✓ Photos in request" : "+ Add to request"}
+                        {selectedRequestDocs.includes("PHOTOS") ? "✓ In request" : "+ Request"}
                       </button>
                     )}
                   </div>
@@ -405,192 +564,29 @@ export function EvidenceReviewSection({
             })}
           </div>
         )}
-      </div>
 
-      {/* Subsection 2: Uploaded & Required Documents */}
-      <div className="evidence-subsection">
-        <div className="subsection-head">
-          <div>
-            <h3>Supporting documents checklist ({checklistOrder.length})</h3>
-            <small>Verify required policy documents, inspect metadata, or queue missing/unclear items.</small>
+        {photos.length === 0 && (
+          <div className="ev-photo-empty-cta">
+            <button
+              type="button"
+              className="ev-soft-purple-btn"
+              disabled={saving}
+              onClick={() => addToRequestWorkflow("PHOTOS", "No damage photographs uploaded yet")}
+            >
+              <CameraIcon className="icon-xs" />
+              <span>Request photographs</span>
+            </button>
           </div>
-        </div>
+        )}
+      </section>
 
-        <div className="ev-doc-table">
-          <div className="ev-doc-row ev-doc-head">
-            <span>Document type</span>
-            <span>State</span>
-            <span>File metadata</span>
-            <span>Validate / Internal remark</span>
-            <span>Request</span>
-          </div>
-
-          {checklistOrder.map((docType) => {
-            const docRow = docByType.get(docType);
-            const isRequired = requiredDocuments.includes(docType);
-            const satisfiedByPhoto = docType === "PHOTOS" && photos.length > 0;
-            const isMissing = !docRow && !satisfiedByPhoto;
-            const isInRequest = selectedRequestDocs.includes(docType);
-
-            let badge = { label: "Missing", cls: "ev-missing" };
-            if (docRow) {
-              badge = formatValidationBadge(docRow.validation_status);
-            } else if (satisfiedByPhoto) {
-              badge =
-                flaggedPhotoCount > 0
-                  ? { label: `${flaggedPhotoCount} photo flagged`, cls: "ev-unclear" }
-                  : verifiedPhotoCount > 0
-                    ? { label: "Verified via photos", cls: "ev-valid" }
-                    : { label: "Uploaded via photos", cls: "ev-pending" };
-            }
-
-            const needsAttention =
-              isMissing ||
-              (docRow ? FLAGGED_STATES.has(docRow.validation_status) : false) ||
-              (docType === "PHOTOS" && flaggedPhotoCount > 0);
-            const remarkDraft = docRow ? (docRemarks[docRow.id] ?? "") : "";
-            const remarkDirty = docRow
-              ? remarkDraft.trim() !== (docRow.review_remark ?? "").trim()
-              : false;
-            const docSize = docRow ? formatBytes(docRow.size_bytes) : null;
-
-            return (
-              <div
-                key={docType}
-                className={`ev-doc-row ${isMissing ? "is-missing-row" : docRow && FLAGGED_STATES.has(docRow.validation_status) ? "is-flagged-row" : ""}`}
-              >
-                <div className="ev-doc-type-cell">
-                  <strong>{DOC_LABELS[docType] ?? docType}</strong>
-                  <span className={`ev-req-tag ${isRequired ? "is-req" : ""}`}>
-                    {isRequired ? "Required" : "Submitted"}
-                  </span>
-                </div>
-
-                <div>
-                  <span className={`ev-state-badge ${badge.cls}`}>{badge.label}</span>
-                </div>
-
-                <div className="ev-doc-meta-cell">
-                  {docRow ? (
-                    docRow.file_name ? (
-                      <>
-                        <strong>{docRow.file_name}</strong>
-                        <small>
-                          {docSize ? `${docSize} · ` : ""}
-                          {docRow.mime_type ? `${docRow.mime_type} · ` : ""}
-                          {docRow.uploaded_at || "Recorded"}
-                        </small>
-                      </>
-                    ) : (
-                      <small>
-                        Checklist declaration recorded
-                        {docRow.uploaded_at ? ` (${docRow.uploaded_at})` : ""} — no file attached
-                      </small>
-                    )
-                  ) : satisfiedByPhoto ? (
-                    <small>{photos.length} photo upload(s) attached in section above</small>
-                  ) : (
-                    <small className="ev-missing-hint">Not uploaded or declared by policyholder</small>
-                  )}
-                </div>
-
-                <div className="ev-doc-validate-cell">
-                  {docRow ? (
-                    <>
-                      <div className="ev-mini-pills">
-                        {VALIDATION_BUTTONS.map((opt) => (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            disabled={saving}
-                            className={`ev-val-pill ev-${opt.value} ${docRow.validation_status === opt.value ? "is-selected" : ""}`}
-                            onClick={() =>
-                              void onValidateDocument(docRow.id, opt.value, remarkDraft)
-                            }
-                          >
-                            {opt.shortLabel}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="ev-doc-remark-inline">
-                        <input
-                          type="text"
-                          aria-label={`Internal remark for ${DOC_LABELS[docType]}`}
-                          value={remarkDraft}
-                          onChange={(e) =>
-                            setDocRemarks((prev) => ({ ...prev, [docRow.id]: e.target.value }))
-                          }
-                          placeholder="Internal review remark…"
-                          maxLength={500}
-                        />
-                        {remarkDirty && (
-                          <button
-                            type="button"
-                            className="ops-mini-btn is-active"
-                            disabled={saving}
-                            onClick={() =>
-                              void onValidateDocument(
-                                docRow.id,
-                                docRow.validation_status || "pending",
-                                remarkDraft,
-                              )
-                            }
-                          >
-                            Save
-                          </button>
-                        )}
-                      </div>
-                    </>
-                  ) : (
-                    <span className="subtle">—</span>
-                  )}
-                </div>
-
-                <div className="ev-doc-action-cell">
-                  {needsAttention ? (
-                    <button
-                      type="button"
-                      className={`ev-request-chip ${isInRequest ? "is-added" : ""}`}
-                      onClick={() => {
-                        if (isInRequest) {
-                          toggleRequestDoc(docType);
-                          setDrawerOpen(true);
-                        } else {
-                          const docStatusLabel = docRow
-                            ? formatValidationBadge(docRow.validation_status).label.toLowerCase()
-                            : "missing";
-                          addToRequestWorkflow(
-                            docType,
-                            `${DOC_LABELS[docType]} marked ${docStatusLabel}${remarkDraft.trim() ? `: ${remarkDraft.trim()}` : ""}`,
-                          );
-                        }
-                      }}
-                    >
-                      {isInRequest ? "✓ Added to request" : "+ Add to request"}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className={`ev-request-chip is-subtle ${isInRequest ? "is-added" : ""}`}
-                      onClick={() => toggleRequestDoc(docType)}
-                    >
-                      {isInRequest ? "✓ In request" : "+ Request"}
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Document Request Composer (Separated Customer Request vs Internal Remark) */}
+      {/* Document Request Composer (opens when Request photographs / Request evidence is clicked) */}
       {drawerOpen && (
-        <form className="ev-request-composer" onSubmit={handleRequestSubmit}>
+        <form className="detail-card ev-request-composer" onSubmit={handleRequestSubmit}>
           <div className="ev-composer-head">
             <div>
-              <strong>Send customer document request (moves status to Docs Pending)</strong>
-              <small>Select all missing or unclear items below to notify the policyholder.</small>
+              <strong>Request customer evidence (sets status to Docs pending)</strong>
+              <small>Select missing or unclear items and send instructions to the customer.</small>
             </div>
             <button
               type="button"
@@ -626,9 +622,9 @@ export function EvidenceReviewSection({
                 rows={3}
                 value={customerRequestMsg}
                 onChange={(e) => setCustomerRequestMsg(e.target.value)}
-                placeholder="Shown directly to customer in Claim Tracking (keep clear and polite)"
+                placeholder="Shown directly to customer in Claim Tracking"
               />
-              <small>Published to the customer tracking timeline &amp; action card.</small>
+              <small>Published to the customer tracking timeline.</small>
             </label>
 
             <label className="ev-split-box is-internal">
@@ -637,7 +633,7 @@ export function EvidenceReviewSection({
                 rows={3}
                 value={internalRequestRemark}
                 onChange={(e) => setInternalRequestRemark(e.target.value)}
-                placeholder="Private claims-desk context (NEVER shown to customer)"
+                placeholder="Private claims-desk context (never shown to customer)"
               />
               <small>Saved only in officer audit trail &amp; internal claim history.</small>
             </label>
@@ -649,7 +645,7 @@ export function EvidenceReviewSection({
               className="ops-primary"
               disabled={saving || (selectedRequestDocs.length === 0 && !customerRequestMsg.trim())}
             >
-              {saving ? "Sending request…" : "Send customer request & set Docs Pending"}
+              {saving ? "Sending request…" : "Send request & set Docs pending"}
             </button>
             <button
               type="button"
@@ -661,6 +657,6 @@ export function EvidenceReviewSection({
           </div>
         </form>
       )}
-    </section>
+    </div>
   );
 }

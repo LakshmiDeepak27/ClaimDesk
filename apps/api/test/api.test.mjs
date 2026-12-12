@@ -280,7 +280,7 @@ describe("Claimora Level 1 API", () => {
         }),
       });
       assert.equal(res.status, 201);
-      assert.equal(res.json.status, "SUBMITTED");
+      assert.equal(res.json.status, "DOCS_PENDING");
       assert.equal(res.json.source_language, s.lang);
       assert.equal(res.json.translation_status, "UNAVAILABLE");
 
@@ -371,7 +371,7 @@ describe("Claimora Level 1 API", () => {
         declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
       });
       assert.equal(c1.status, 201);
-      assert.equal(c1.json.status, "SUBMITTED"); // never auto-approved/rejected
+      assert.equal(c1.json.status, "DOCS_PENDING"); // triaged deterministically by R3 (missing docs), never translation
       assert.equal(c1.json.translation_status, "PENDING");
 
       // Wait briefly for persistent async translation_jobs worker
@@ -700,6 +700,108 @@ describe("Claimora Level 1 API", () => {
     assert.ok(!custRaw.includes("PRIVATE_GLARE_REMARK"));
     assert.ok(!custRaw.includes("INTERNAL_CROPPED_RC"));
     assert.ok(!custRaw.includes("PRIVATE_REQUEST_REASON"));
+
+    // Customer uploads an actual PDF for RC -> resets validation_status to 'pending' and exposes safe file_url
+    const fakePdf = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n");
+    const docUploadRes = await fetch(
+      `${baseUrl}/claims/${claimId}/customer/documents/upload?policy_no=MP-1006&reg_no=KA03LM4321&doc_type=RC&file_name=rc-front.pdf`,
+      { method: "POST", headers: { "Content-Type": "application/pdf" }, body: fakePdf },
+    );
+    assert.equal(docUploadRes.status, 201);
+    const docUploadJson = await docUploadRes.json();
+    assert.equal(docUploadJson.document.has_file, true);
+    assert.equal(docUploadJson.document.mime_type, "application/pdf");
+    assert.equal(docUploadJson.document.validation_status, "pending");
+    assert.equal(docUploadJson.document.stored_path, undefined);
+
+    // Other customer/wrong policy cannot fetch the uploaded file (403)
+    const forbiddenFile = await fetch(
+      `${baseUrl}/claims/${claimId}/documents/${docUploadJson.document.id}/file?policy_no=MP-1001&reg_no=KA01AB1234`,
+    );
+    assert.equal(forbiddenFile.status, 403);
+
+    // Authorized officer/customer file URL serves exact bytes without leaking paths
+    const originUrl = baseUrl.replace(/\/api$/, "");
+    const okFile = await fetch(`${originUrl}${docUploadJson.document.file_url}`);
+    assert.equal(okFile.status, 200);
+    assert.equal(okFile.headers.get("content-type")?.includes("application/pdf"), true);
+    assert.equal(okFile.headers.get("x-content-type-options"), "nosniff");
+
+    // Rejects forged non-PDF binary masquerading as PDF
+    const fakeExe = Buffer.from("MZ-NOT-A-PDF");
+    const badDocUpload = await fetch(
+      `${baseUrl}/claims/${claimId}/customer/documents/upload?policy_no=MP-1006&reg_no=KA03LM4321&doc_type=RC`,
+      { method: "POST", headers: { "Content-Type": "application/pdf" }, body: fakeExe },
+    );
+    assert.equal(badDocUpload.status, 400);
+
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  });
+
+  it("executes Level 2 playbook triage rules, payout math, NCB advisory decisions, and SLA S1/S2/S3 jobs", async () => {
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+
+    // Inactive policy -> R1 POLICY_INACTIVE
+    const r1 = await req("/claims", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        policy_no: "MP-1006",
+        claim_type: "accident",
+        incident_date: "2020-01-01",
+        description: "Old incident outside policy period.",
+        declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
+        documents_submitted: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
+        estimate: [{ item: "Bumper", part_type: "plastic", amount_inr: 6000 }],
+      }),
+    });
+    assert.equal(r1.status, 201);
+    assert.equal(r1.json.status, "REJECT_RECOMMENDED");
+    assert.ok(r1.json.flags.includes("POLICY_INACTIVE"));
+    assert.equal(r1.json.estimated_payable_inr, 0);
+
+    // NCB advisory -> customer proceeds -> MANUAL_REVIEW
+    const r6 = await req("/claims", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        policy_no: "MP-1011",
+        claim_type: "glass",
+        incident_date: "2026-10-25",
+        reported_at: "2026-10-25T09:30:00",
+        garage_id: "G-10",
+        description: "Small stone chip on windshield.",
+        declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
+        documents_submitted: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
+        estimate: [
+          { item: "Windshield", part_type: "glass", amount_inr: 3500 },
+          { item: "Labour", part_type: "labour", amount_inr: 800 },
+        ],
+      }),
+    });
+    assert.equal(r6.status, 201);
+    assert.equal(r6.json.status, "CUSTOMER_CONFIRMATION_PENDING");
+    assert.equal(r6.json.estimated_payable_inr, 3300);
+
+    const ncbDec = await req(`/claims/${r6.json.claim_id}/customer/ncb-decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ policy_no: "MP-1011", reg_no: "GJ01WX7788", decision: "proceed" }),
+    });
+    assert.equal(ncbDec.status, 200);
+    assert.equal(ncbDec.json.status, "MANUAL_REVIEW");
+
+    // SLA job run on seeded state + 3-day future window triggers reminders / breaches
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const sla = await req("/admin/run-sla", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ now: "2026-12-20T18:00:00" }),
+    });
+    assert.equal(sla.status, 200);
+    assert.ok(Array.isArray(sla.json.actions));
+    assert.ok(sla.json.actions.some((a) => a.action === "REMINDER_SENT"));
+    assert.ok(sla.json.actions.some((a) => a.action === "SLA_BREACH"));
 
     await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   });

@@ -68,13 +68,28 @@ export interface PhotoRecord {
   size_bytes: number;
   uploaded_at: string;
   url: string;
+  validation_status?: "pending" | "valid" | "unclear" | "duplicate" | "irrelevant" | "needs_reupload";
 }
 
 export interface DocumentRecord {
   id: number;
   doc_type: DocType;
   file_name: string | null;
+  mime_type?: string | null;
+  size_bytes?: number | null;
   uploaded_at: string | null;
+  validation_status?: "pending" | "valid" | "unclear" | "duplicate" | "irrelevant" | "needs_reupload";
+  has_file?: boolean;
+  file_url?: string | null;
+}
+
+export interface PayoutBreakdownLine {
+  item: string;
+  part_type: PartType;
+  gross_inr: number;
+  depreciation_rate: number;
+  depreciation_inr: number;
+  net_inr: number;
 }
 
 export interface HistoryRecord {
@@ -130,6 +145,13 @@ export interface CustomerClaimDetail {
   estimate_items: EstimateItemRecord[];
   missing_documents: DocType[];
   customer_messages?: CustomerMessageRecord[];
+  payout_summary?: {
+    estimated_payable_inr: number;
+    deductible_inr: number;
+    ncb_at_stake_inr: number;
+    zero_dep_applied: boolean;
+    breakdown: PayoutBreakdownLine[];
+  };
 }
 
 export interface PendingPhoto {

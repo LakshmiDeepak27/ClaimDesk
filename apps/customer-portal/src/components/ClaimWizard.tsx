@@ -68,6 +68,7 @@ interface ClaimWizardProps {
   cause: string;
   declarations: Declarations;
   docs: DocType[];
+  pendingDocFiles: Partial<Record<DocType, File>>;
   photos: PendingPhoto[];
   estimate: EstimateLineInput[];
   error: string;
@@ -88,6 +89,8 @@ interface ClaimWizardProps {
   onChangeCause: (cause: string) => void;
   onChangeDeclaration: (key: keyof Declarations, value: boolean) => void;
   onToggleDoc: (doc: DocType) => void;
+  onAttachDocFile: (doc: DocType, file: File) => void;
+  onClearDocFile: (doc: DocType) => void;
   onAddPhotos: (files: FileList | null) => void;
   onRemovePhoto: (id: string) => void;
   onAddEstimateLine: () => void;
@@ -132,6 +135,7 @@ export function ClaimWizard(props: ClaimWizardProps) {
     cause,
     declarations,
     docs,
+    pendingDocFiles,
     photos,
     estimate,
     error,
@@ -152,6 +156,8 @@ export function ClaimWizard(props: ClaimWizardProps) {
     onChangeCause,
     onChangeDeclaration,
     onToggleDoc,
+    onAttachDocFile,
+    onClearDocFile,
     onAddPhotos,
     onRemovePhoto,
     onAddEstimateLine,
@@ -743,27 +749,60 @@ export function ClaimWizard(props: ClaimWizardProps) {
                   <div className="checklist-rows">
                     {checklistOrder.map((docType) => {
                       const added = docs.includes(docType);
+                      const attachedFile = pendingDocFiles[docType];
                       return (
-                        <button
-                          key={docType}
-                          type="button"
-                          className="checklist-row-btn"
-                          aria-pressed={added}
-                          onClick={() => onToggleDoc(docType)}
-                        >
-                          <span className="checklist-icon-box">
-                            <DocChecklistIcon docType={docType} />
-                          </span>
-                          <span className="checklist-row-label">
-                            <strong>{t.docsLabels[docType]}</strong>
-                          </span>
-                          <span className={`checklist-status ${added ? "is-added" : ""}`}>
-                            <span className="status-circle" aria-hidden="true">
-                              {added ? "✓" : ""}
+                        <div key={docType} className="checklist-row-upload">
+                          <button
+                            type="button"
+                            className="checklist-row-btn"
+                            aria-pressed={added}
+                            onClick={() => onToggleDoc(docType)}
+                          >
+                            <span className="checklist-icon-box">
+                              <DocChecklistIcon docType={docType} />
                             </span>
-                            <span>{added ? t.added : t.notAdded}</span>
-                          </span>
-                        </button>
+                            <span className="checklist-row-label">
+                              <strong>{t.docsLabels[docType]}</strong>
+                              {attachedFile && (
+                                <small className="doc-file-attached-meta">
+                                  File ready: {attachedFile.name}
+                                </small>
+                              )}
+                            </span>
+                            <span className={`checklist-status ${added ? "is-added" : ""}`}>
+                              <span className="status-circle" aria-hidden="true">
+                                {added ? "✓" : ""}
+                              </span>
+                              <span>
+                                {attachedFile ? "File attached" : added ? t.added : t.notAdded}
+                              </span>
+                            </span>
+                          </button>
+                          <div className="doc-upload-bar">
+                            <label className="doc-file-trigger">
+                              <input
+                                type="file"
+                                className="sr-only-input"
+                                accept=".pdf,image/jpeg,image/png,image/webp"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  if (f) onAttachDocFile(docType, f);
+                                  e.target.value = "";
+                                }}
+                              />
+                              <span>{attachedFile ? "Replace file" : "Upload PDF / Photo"}</span>
+                            </label>
+                            {attachedFile && (
+                              <button
+                                type="button"
+                                className="doc-file-clear"
+                                onClick={() => onClearDocFile(docType)}
+                              >
+                                Remove file
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       );
                     })}
 

@@ -47,6 +47,8 @@ interface TrackingViewProps {
   onUploadPhotos: (files: FileList | null) => void;
   onRetryFailedPhotos: () => void;
   onAddDocument: (doc: DocType) => Promise<void>;
+  onUploadDocFile: (doc: DocType, file: File) => Promise<void>;
+  onNcbDecision: (decision: "proceed" | "withdraw") => Promise<void>;
   onAddEstimate: (item: string, partType: PartType, amountInr: number) => Promise<boolean>;
   onBackHome: () => void;
   onOpenHelp: () => void;
@@ -83,6 +85,8 @@ export function TrackingView({
   onUploadPhotos,
   onRetryFailedPhotos,
   onAddDocument,
+  onUploadDocFile,
+  onNcbDecision,
   onAddEstimate,
   onBackHome,
   onOpenHelp,
@@ -101,6 +105,7 @@ export function TrackingView({
   const [estAmount, setEstAmount] = useState("");
   const [estBusy, setEstBusy] = useState(false);
   const [estTouched, setEstTouched] = useState(false);
+  const [ncbBusy, setNcbBusy] = useState<"proceed" | "withdraw" | null>(null);
   const [lightboxPhoto, setLightboxPhoto] = useState<{ src: string; caption: string } | null>(null);
 
   const claim = detail?.claim;
@@ -109,8 +114,15 @@ export function TrackingView({
   const missingDocs = detail?.missing_documents ?? [];
   const photos = detail?.photos ?? [];
   const documents = detail?.documents ?? [];
+  const flaggedDocs = documents.filter((d) =>
+    ["needs_reupload", "unclear", "duplicate", "irrelevant"].includes(d.validation_status ?? ""),
+  );
+  const flaggedPhotosCount = photos.filter((p) =>
+    ["needs_reupload", "unclear", "duplicate", "irrelevant"].includes(p.validation_status ?? ""),
+  ).length;
   const estimateItems = detail?.estimate_items ?? [];
   const estimateTotal = estimateItems.reduce((sum, item) => sum + item.amount_inr, 0);
+  const payout = detail?.payout_summary;
 
   const milestones: MilestoneStep[] = useMemo(() => {
     const isFinal = ["FAST_TRACK_APPROVED", "APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"].includes(status);
@@ -158,8 +170,6 @@ export function TrackingView({
     const reqSet = new Set(req);
     return [...CHECKLIST_DOC_TYPES].sort((a, b) => (reqSet.has(a) ? 0 : 1) - (reqSet.has(b) ? 0 : 1));
   }, [claim?.claim_type]);
-
-  const presentDocs = useMemo(() => new Set(documents.map((d) => d.doc_type)), [documents]);
 
   const copyRef = async () => {
     try {
@@ -385,7 +395,47 @@ export function TrackingView({
             </section>
           )}
 
-          {missingDocs.length > 0 && (
+          {status === "CUSTOMER_CONFIRMATION_PENDING" && payout && (
+            <section className="ncb-decision-card" aria-label="No-Claim Bonus confirmation">
+              <div className="ncb-decision-head">
+                <span className="next-action-pill">Decision required</span>
+                <strong>Review your No-Claim Bonus (NCB) impact</strong>
+              </div>
+              <p className="ncb-decision-copy">
+                Your estimated payable payout ({formatInr(payout.estimated_payable_inr)}) is lower than your{" "}
+                No-Claim Bonus renewal value at stake ({formatInr(payout.ncb_at_stake_inr)}). Would you like to
+                continue or withdraw to keep your bonus?
+              </p>
+              <div className="ncb-decision-actions">
+                <button
+                  type="button"
+                  className="btn-ncb-proceed"
+                  disabled={ncbBusy !== null}
+                  onClick={async () => {
+                    setNcbBusy("proceed");
+                    await onNcbDecision("proceed");
+                    setNcbBusy(null);
+                  }}
+                >
+                  {ncbBusy === "proceed" ? "Submitting…" : "Proceed with claim"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ncb-withdraw"
+                  disabled={ncbBusy !== null}
+                  onClick={async () => {
+                    setNcbBusy("withdraw");
+                    await onNcbDecision("withdraw");
+                    setNcbBusy(null);
+                  }}
+                >
+                  {ncbBusy === "withdraw" ? "Closing…" : "Withdraw & keep NCB"}
+                </button>
+              </div>
+            </section>
+          )}
+
+          {(missingDocs.length > 0 || flaggedDocs.length > 0 || flaggedPhotosCount > 0) && (
             <button
               type="button"
               className="next-action-cta-card"
@@ -398,13 +448,54 @@ export function TrackingView({
               </span>
               <span className="next-action-copy">
                 <span className="next-action-pill">{t.nextAction}</span>
-                <strong>{t.addRemainingDocs}</strong>
+                <strong>
+                  {flaggedDocs.length > 0 || flaggedPhotosCount > 0
+                    ? "Re-upload requested evidence"
+                    : t.addRemainingDocs}
+                </strong>
                 <small>
-                  {missingDocs.map((d) => t.docsLabels[d] ?? DOC_META[d].label).join(", ")}
+                  {[
+                    ...missingDocs.map((d) => t.docsLabels[d] ?? DOC_META[d].label),
+                    ...flaggedDocs.map((d) => `${DOC_META[d.doc_type].label} (re-upload)`),
+                    ...(flaggedPhotosCount > 0 ? ["Damage photos (re-upload)"] : []),
+                  ].join(", ")}
                 </small>
               </span>
               <ArrowRightIcon className="icon-sm next-action-arrow" />
             </button>
+          )}
+
+          {payout && (estimateItems.length > 0 || payout.estimated_payable_inr > 0) && (
+            <section className="payout-summary-card" aria-label="Estimated payout breakdown">
+              <div className="payout-head">
+                <div>
+                  <span className="payout-kicker">Estimated claim payout</span>
+                  <strong className="payout-big tabular">{formatInr(payout.estimated_payable_inr)}</strong>
+                </div>
+                <span className={`payout-dep-badge ${payout.zero_dep_applied ? "is-zero" : ""}`}>
+                  {payout.zero_dep_applied ? "Zero-Dep Applied" : "Standard Depreciation"}
+                </span>
+              </div>
+              <div className="payout-meta-row">
+                <span>Deductible: <b>{formatInr(payout.deductible_inr)}</b></span>
+                <span>NCB at stake: <b>{formatInr(payout.ncb_at_stake_inr)}</b></span>
+              </div>
+              {payout.breakdown.length > 0 && (
+                <ul className="payout-lines">
+                  {payout.breakdown.map((b, i) => (
+                    <li key={`${b.item}-${i}`}>
+                      <span>{b.item} <small>({b.part_type})</small></span>
+                      <span className="tabular">
+                        {formatInr(b.net_inr)}
+                        {b.depreciation_inr > 0 && (
+                          <small className="payout-dep-sub"> −{formatInr(b.depreciation_inr)} dep</small>
+                        )}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
           )}
 
           {/* Expandable full claim overview */}
@@ -605,44 +696,108 @@ export function TrackingView({
                 )}
               </section>
 
-              {/* Checklist card matching Screenshot 2 */}
+              {/* Checklist & actual document upload */}
               <section id="section-docs" className="checklist-card">
                 <div className="checklist-card-head">
-                  <h2>Claim documents checklist</h2>
-                  <p>Tap any missing item to mark it as provided.</p>
+                  <h2>Claim documents</h2>
+                  <p>Upload PDF or photo files for required documents. Newly uploaded files wait for officer review.</p>
                 </div>
                 <div className="checklist-rows">
                   {docRowsOrder.map((docType) => {
-                    const added = presentDocs.has(docType);
+                    const docRec = documents.find((d) => d.doc_type === docType);
+                    const added = Boolean(docRec);
+                    const hasFile = Boolean(docRec?.has_file);
+                    const valStatus = docRec?.validation_status ?? "pending";
+                    const needsAttention = ["needs_reupload", "unclear", "duplicate", "irrelevant"].includes(valStatus);
+                    const isVerified = valStatus === "valid";
                     const isSaving = docBusy === docType;
+
+                    let statusLabel = "Not uploaded";
+                    let statusClass = "";
+                    if (needsAttention) {
+                      statusLabel = "Re-upload requested";
+                      statusClass = "is-warn";
+                    } else if (hasFile && isVerified) {
+                      statusLabel = "Verified";
+                      statusClass = "is-added";
+                    } else if (hasFile) {
+                      statusLabel = "Awaiting officer review";
+                      statusClass = "is-review";
+                    } else if (added) {
+                      statusLabel = "Declared — attach file";
+                      statusClass = "is-added";
+                    }
+
                     return (
-                      <button
-                        key={docType}
-                        type="button"
-                        className="checklist-row-btn"
-                        disabled={added || docBusy !== null}
-                        onClick={async () => {
-                          setDocBusy(docType);
-                          await onAddDocument(docType);
-                          setDocBusy(null);
-                        }}
-                      >
-                        <span className="checklist-icon-box">
-                          <DocRowIcon docType={docType} />
-                        </span>
-                        <span className="checklist-row-label">
-                          <strong>{DOC_META[docType].label}</strong>
-                          {!added && missingDocs.includes(docType) && (
-                            <small className="text-warn">Required — tap to mark provided</small>
-                          )}
-                        </span>
-                        <span className={`checklist-status ${added ? "is-added" : ""}`}>
-                          <span className="status-circle" aria-hidden="true">
-                            {added ? "✓" : ""}
+                      <div key={docType} className="checklist-row-upload">
+                        <div className="checklist-row-btn checklist-row-static">
+                          <span className="checklist-icon-box">
+                            <DocRowIcon docType={docType} />
                           </span>
-                          <span>{isSaving ? "Saving…" : added ? "Added" : "Not added"}</span>
-                        </span>
-                      </button>
+                          <span className="checklist-row-label">
+                            <strong>{DOC_META[docType].label}</strong>
+                            {hasFile && docRec?.file_name && (
+                              <small className="doc-file-attached-meta">
+                                {docRec.file_name}
+                                {docRec.uploaded_at ? ` · ${formatIstDateTime(docRec.uploaded_at)}` : ""}
+                              </small>
+                            )}
+                            {!added && missingDocs.includes(docType) && (
+                              <small className="text-warn">Required — upload PDF or photo</small>
+                            )}
+                            {needsAttention && (
+                              <small className="text-warn">Officer requested a clearer file</small>
+                            )}
+                          </span>
+                          <span className={`checklist-status ${statusClass}`}>
+                            <span className="status-circle" aria-hidden="true">
+                              {isVerified ? "✓" : hasFile || added ? "•" : ""}
+                            </span>
+                            <span>{isSaving ? "Uploading…" : statusLabel}</span>
+                          </span>
+                        </div>
+                        <div className="doc-upload-bar">
+                          <label className="doc-file-trigger">
+                            <input
+                              type="file"
+                              className="sr-only-input"
+                              accept=".pdf,image/jpeg,image/png,image/webp"
+                              disabled={docBusy !== null}
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = "";
+                                if (!file) return;
+                                setDocBusy(docType);
+                                await onUploadDocFile(docType, file);
+                                setDocBusy(null);
+                              }}
+                            />
+                            <span>
+                              {isSaving
+                                ? "Uploading…"
+                                : needsAttention
+                                  ? "Upload new file"
+                                  : hasFile
+                                    ? "Replace file"
+                                    : "Upload PDF / Photo"}
+                            </span>
+                          </label>
+                          {!added && (
+                            <button
+                              type="button"
+                              className="doc-file-clear"
+                              disabled={docBusy !== null}
+                              onClick={async () => {
+                                setDocBusy(docType);
+                                await onAddDocument(docType);
+                                setDocBusy(null);
+                              }}
+                            >
+                              Mark provided
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     );
                   })}
                 </div>

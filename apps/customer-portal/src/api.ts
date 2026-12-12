@@ -3,6 +3,7 @@ import type {
   CustomerClaimDetail,
   Declarations,
   DocType,
+  DocumentRecord,
   Garage,
   LanguageCode,
   PartType,
@@ -189,6 +190,72 @@ export function uploadSinglePhoto(
       reject(new Error(`Network error while uploading "${file.name}". Tap retry to upload again.`));
     };
     xhr.send(file);
+  });
+}
+
+export function validateDocumentFile(file: File): string | null {
+  const name = file.name.toLowerCase();
+  const mime = file.type.trim().toLowerCase();
+  const validMime = ["application/pdf", "image/jpeg", "image/jpg", "image/png", "image/webp"].includes(mime);
+  const validExt = /\.(pdf|jpe?g|png|webp)$/i.test(name);
+  if (!validMime && !validExt) {
+    return `"${file.name}" is not supported. Upload a PDF, JPEG, PNG, or WebP document.`;
+  }
+  if (file.size === 0) {
+    return `"${file.name}" appears to be empty.`;
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    return `"${file.name}" exceeds the 8 MB upload limit.`;
+  }
+  return null;
+}
+
+export async function uploadClaimDocumentFile(
+  claimId: string,
+  policyNo: string,
+  regNo: string,
+  docType: DocType,
+  file: File,
+): Promise<DocumentRecord> {
+  const qs = new URLSearchParams({
+    policy_no: policyNo.trim(),
+    reg_no: regNo.trim(),
+    doc_type: docType,
+    file_name: file.name,
+  });
+  const form = new FormData();
+  form.append("file", file, file.name);
+  const res = await fetch(`/api/claims/${encodeURIComponent(claimId)}/customer/documents/upload?${qs}`, {
+    method: "POST",
+    body: form,
+  });
+  const text = await res.text();
+  let json: { document?: DocumentRecord; error?: string } | null = null;
+  try {
+    json = JSON.parse(text) as { document?: DocumentRecord; error?: string };
+  } catch {
+    json = null;
+  }
+  if (!res.ok || !json?.document) {
+    throw new Error(json?.error ?? `Could not upload "${file.name}" (${res.status}).`);
+  }
+  return json.document;
+}
+
+export async function submitCustomerNcbDecision(
+  claimId: string,
+  policyNo: string,
+  regNo: string,
+  decision: "proceed" | "withdraw",
+): Promise<{ claim_id: string; status: string; status_updated_at: string }> {
+  return apiJson(`/claims/${encodeURIComponent(claimId)}/customer/ncb-decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      policy_no: policyNo.trim(),
+      reg_no: regNo.trim(),
+      decision,
+    }),
   });
 }
 

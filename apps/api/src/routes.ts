@@ -9,6 +9,12 @@ import { fileURLToPath } from "node:url";
 import { DOC_TYPES, EVIDENCE_VALIDATION_STATES, PART_TYPES } from "./schema.js";
 import { istNow } from "./time.js";
 import {
+  REQUIRED_DOCS_BY_TYPE,
+  evaluateClaimTriage,
+  type EstimateLineInput,
+  type PolicyRecord,
+} from "./triage.js";
+import {
   MAX_TRANSLATION_INPUT_CHARS,
   SUPPORTED_LANGUAGES,
   planClaimTranslation,
@@ -76,12 +82,6 @@ function isClaimOwnedByPolicy(
 
 const DEFAULT_PHOTO_DIR = resolve(fileURLToPath(new URL("../../../data/evidence/", import.meta.url)));
 const statuses = ["SUBMITTED", "DOCS_PENDING", "MANUAL_REVIEW", "SENIOR_REVIEW", "FAST_TRACK_APPROVED", "APPROVED", "REJECT_RECOMMENDED", "CUSTOMER_CONFIRMATION_PENDING", "SETTLED", "REJECTED", "AUTO_CLOSED"];
-const REQUIRED_DOCS_BY_TYPE: Record<string, string[]> = {
-  accident: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
-  theft: ["RC", "DRIVING_LICENCE", "FIR", "BOTH_KEYS"],
-  flood: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
-  glass: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
-};
 const photoLimit = 8 * 1024 * 1024;
 
 function computeClaimAgeDays(reportedAt: unknown): number {
@@ -181,6 +181,62 @@ function nextClaimId(db: DatabaseSync): string {
   return `CL-${String(max + 1).padStart(4, "0")}`;
 }
 
+const DOC_UPLOAD_TYPES = ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "FIR", "BOTH_KEYS"] as const;
+
+function detectVerifiedMime(buffer: Buffer): "image/jpeg" | "image/png" | "image/webp" | "application/pdf" | null {
+  if (buffer.length >= 3 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255) {
+    return "image/jpeg";
+  }
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 137 && buffer[1] === 80 && buffer[2] === 78 && buffer[3] === 71 &&
+    buffer[4] === 13 && buffer[5] === 10 && buffer[6] === 26 && buffer[7] === 10
+  ) {
+    return "image/png";
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer[0] === 82 && buffer[1] === 73 && buffer[2] === 70 && buffer[3] === 70 &&
+    buffer.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (buffer.length >= 5 && buffer.subarray(0, 5).toString("ascii") === "%PDF-") {
+    return "application/pdf";
+  }
+  return null;
+}
+
+function sanitizeDocDto(
+  row: Row,
+  claimId: string,
+  policyNo: string,
+  regNo: string,
+  includeOfficerFields: boolean,
+): Row {
+  const hasFile = Boolean(row.stored_path);
+  const fileUrl = hasFile
+    ? `/api/claims/${encodeURIComponent(claimId)}/documents/${row.id}/file?policy_no=${encodeURIComponent(policyNo)}&reg_no=${encodeURIComponent(regNo)}`
+    : null;
+  const base: Row = {
+    id: row.id,
+    doc_type: row.doc_type,
+    file_name: row.file_name ?? null,
+    mime_type: row.mime_type ?? null,
+    size_bytes: row.size_bytes ?? null,
+    uploaded_at: row.uploaded_at ?? null,
+    validation_status: row.validation_status ?? "pending",
+    has_file: hasFile,
+    file_url: fileUrl,
+  };
+  if (includeOfficerFields) {
+    base.review_remark = row.review_remark ?? null;
+    base.reviewed_at = row.reviewed_at ?? null;
+    base.reviewed_by = row.reviewed_by ?? null;
+  }
+  return base;
+}
+
 export function createRouter(
   db: DatabaseSync,
   options: { photoDir?: string; translationConfig?: TranslationProviderConfig | null } = {},
@@ -189,7 +245,12 @@ export function createRouter(
   const router = express.Router();
   router.use((req, res, next) => {
     const ct = req.headers["content-type"]?.toLowerCase() ?? "";
-    if (ct.startsWith("multipart/form-data") || ct.startsWith("image/")) {
+    if (
+      ct.startsWith("multipart/form-data") ||
+      ct.startsWith("image/") ||
+      ct.startsWith("application/pdf") ||
+      ct.startsWith("application/octet-stream")
+    ) {
       next();
       return;
     }
@@ -291,6 +352,43 @@ export function createRouter(
     sendClaimPhoto(req.params.id, req.params.photoId, res);
   });
 
+  router.get("/claims/:id/documents/:docId/file", (req, res) => {
+    const policyNo = req.query.policy_no;
+    const regNo = req.query.reg_no;
+    if (!isStr(policyNo) || !isStr(regNo) || !isClaimOwnedByPolicy(db, req.params.id, policyNo, regNo)) {
+      res.status(403).json({ error: "Verify the policy number and vehicle registration to view evidence" });
+      return;
+    }
+    const docId = Number(req.params.docId);
+    if (!Number.isInteger(docId) || docId <= 0) {
+      res.status(400).json({ error: "Invalid document id" });
+      return;
+    }
+    const doc = db
+      .prepare("SELECT stored_path, mime_type, file_name FROM claim_documents WHERE claim_id=? AND id=?")
+      .get(req.params.id, docId) as Row | undefined;
+    if (!doc || !doc.stored_path || !doc.mime_type) {
+      res.status(404).json({ error: "No uploaded file attached to this document record" });
+      return;
+    }
+    const filePath = resolve(photoDir, basename(String(doc.stored_path)));
+    if (!filePath.startsWith(photoDir + "/") && !filePath.startsWith(photoDir + "\\")) {
+      res.status(400).json({ error: "Invalid evidence path" });
+      return;
+    }
+    const safeName = String(doc.file_name || "evidence").replace(/[\"\\\r\n]/g, "");
+    const disposition = req.query.download === "1" ? "attachment" : "inline";
+    try {
+      res
+        .type(String(doc.mime_type))
+        .set("X-Content-Type-Options", "nosniff")
+        .set("Content-Disposition", `${disposition}; filename="${safeName}"`)
+        .send(readFileSync(filePath));
+    } catch {
+      res.status(404).json({ error: "Evidence file unavailable" });
+    }
+  });
+
   router.get("/claims/:id/customer", (req, res) => {
     const policyNo=req.query.policy_no, regNo=req.query.reg_no;
     if(!isStr(policyNo)||!isStr(regNo)){res.status(400).json({error:"Policy number and vehicle registration are required"});return;}
@@ -310,13 +408,96 @@ export function createRouter(
       CASE WHEN actor='officer' AND customer_message IS NULL THEN 'Your claim status was updated' ELSE COALESCE(customer_message, note) END AS note,
       changed_at
       FROM claim_status_history WHERE claim_id=? AND to_status<>'REJECT_RECOMMENDED' ORDER BY changed_at,id`).all(req.params.id);
-    const documents=db.prepare("SELECT id,doc_type,file_name,uploaded_at FROM claim_documents WHERE claim_id=? ORDER BY id").all(req.params.id);
-    const photos=(db.prepare("SELECT id,file_name,mime_type,size_bytes,uploaded_at FROM claim_photos WHERE claim_id=? ORDER BY id").all(req.params.id) as Row[]).map(p=>({...p,url:`/api/claims/${req.params.id}/evidence/${p.id}?policy_no=${encodeURIComponent(String(claim.policy_no))}&reg_no=${encodeURIComponent(String(claim.vehicle_reg_no))}`}));
+    const rawDocuments = db
+      .prepare("SELECT id,doc_type,file_name,stored_path,mime_type,size_bytes,uploaded_at,validation_status FROM claim_documents WHERE claim_id=? ORDER BY id")
+      .all(req.params.id) as Row[];
+    const documents = rawDocuments.map((d) =>
+      sanitizeDocDto(d, req.params.id, String(claim.policy_no), String(claim.vehicle_reg_no), false),
+    );
+    const photos=(db.prepare("SELECT id,file_name,mime_type,size_bytes,uploaded_at,validation_status FROM claim_photos WHERE claim_id=? ORDER BY id").all(req.params.id) as Row[]).map(p=>({...p,url:`/api/claims/${req.params.id}/evidence/${p.id}?policy_no=${encodeURIComponent(String(claim.policy_no))}&reg_no=${encodeURIComponent(String(claim.vehicle_reg_no))}`}));
     const estimate_items=db.prepare("SELECT id,item,part_type,amount_inr FROM claim_estimate_items WHERE claim_id=? ORDER BY id").all(req.params.id);
     const customer_messages=db.prepare("SELECT id,note,author,created_at FROM claim_notes WHERE claim_id=? AND visibility='customer' ORDER BY created_at DESC, id DESC").all(req.params.id);
     const present=new Set((documents as Row[]).map(d=>d.doc_type));if(photos.length)present.add("PHOTOS");
     const missing_documents=(REQUIRED_DOCS_BY_TYPE[String(claim.claim_type)]||[]).filter(d=>!present.has(d));
-    res.json({claim:{...intBool(claim,[...CLAIM_BOOLS,"zero_dep_addon","garage_network"]),status:claim.status==="REJECT_RECOMMENDED"?"MANUAL_REVIEW":claim.status},history,documents,photos,estimate_items,missing_documents,customer_messages});
+    const policyForEval = db
+      .prepare("SELECT policy_no, vehicle_first_reg_date, idv_inr, start_date, end_date, zero_dep_addon, ncb_percent, base_od_premium_inr FROM policies WHERE policy_no=?")
+      .get(String(claim.policy_no)) as unknown as PolicyRecord;
+    const computedEval = evaluateClaimTriage(db, {
+      claim_id: String(claim.claim_id),
+      policy: policyForEval,
+      garage_network: claim.garage_id ? claim.garage_network === 1 : null,
+      garage_name: (claim.garage_name as string | null) ?? null,
+      claim_type: String(claim.claim_type),
+      incident_date: String(claim.incident_date),
+      reported_at: String(claim.reported_at),
+      driver_had_valid_licence: claim.driver_had_valid_licence === 1,
+      alcohol_involved: claim.alcohol_involved === 1,
+      commercial_use: claim.commercial_use === 1,
+      cause: String(claim.cause),
+      documents_submitted: Array.from(present) as string[],
+      estimate: estimate_items as unknown as EstimateLineInput[],
+    });
+    const estimatedPayableInr =
+      typeof claim.estimated_payable_inr === "number"
+        ? claim.estimated_payable_inr
+        : computedEval.estimated_payable_inr;
+    const ncbAtStakeInr =
+      typeof claim.ncb_at_stake_inr === "number"
+        ? claim.ncb_at_stake_inr
+        : computedEval.ncb_at_stake_inr;
+    const depreciationBreakdown = claim.depreciation_breakdown_json
+      ? JSON.parse(String(claim.depreciation_breakdown_json))
+      : computedEval.breakdown;
+    res.json({
+      claim: {
+        ...intBool(claim, [...CLAIM_BOOLS, "zero_dep_addon", "garage_network"]),
+        status: claim.status === "REJECT_RECOMMENDED" ? "MANUAL_REVIEW" : claim.status,
+      },
+      history,
+      documents,
+      photos,
+      estimate_items,
+      missing_documents,
+      customer_messages,
+      payout_summary: {
+        estimated_payable_inr: estimatedPayableInr,
+        deductible_inr: computedEval.deductible_inr,
+        ncb_at_stake_inr: ncbAtStakeInr,
+        zero_dep_applied: computedEval.zero_dep_applied,
+        breakdown: depreciationBreakdown,
+      },
+    });
+  });
+
+  router.post("/claims/:id/customer/ncb-decision", (req, res) => {
+    const { policy_no: policyNo, reg_no: regNo, decision } = req.body ?? {};
+    if (!isStr(policyNo) || !isStr(regNo) || (decision !== "proceed" && decision !== "withdraw")) {
+      res.status(400).json({ error: "Provide verified policy details and decision ('proceed' or 'withdraw')" });
+      return;
+    }
+    if (!isClaimOwnedByPolicy(db, req.params.id, policyNo, regNo)) {
+      res.status(403).json({ error: "Claim reference and policy details do not match" });
+      return;
+    }
+    const row = db.prepare("SELECT status FROM claims WHERE claim_id=?").get(req.params.id) as { status: string } | undefined;
+    if (!row || row.status !== "CUSTOMER_CONFIRMATION_PENDING") {
+      res.status(409).json({ error: "Claim is not awaiting NCB confirmation" });
+      return;
+    }
+    const nextStatus = decision === "proceed" ? "MANUAL_REVIEW" : "AUTO_CLOSED";
+    const msg =
+      decision === "proceed"
+        ? "Customer confirmed to proceed with claim after reviewing NCB advisory."
+        : "Customer withdrew claim to preserve NCB bonus.";
+    const now = istNow();
+    db.exec("BEGIN;");
+    try {
+      db.prepare("UPDATE claims SET status=?, status_updated_at=? WHERE claim_id=?").run(nextStatus, now, req.params.id);
+      db.prepare("INSERT INTO claim_status_history (claim_id,from_status,to_status,actor,note,customer_message,changed_at) VALUES (?,'CUSTOMER_CONFIRMATION_PENDING',?,'customer',?,?,?)").run(req.params.id, nextStatus, msg, msg, now);
+      db.prepare("INSERT INTO audit_log (entity_type,entity_id,action,actor,payload_json,at) VALUES ('claim',?,'ncb_decision','customer',?,?)").run(req.params.id, JSON.stringify({ decision, next_status: nextStatus }), now);
+      db.exec("COMMIT;");
+      res.json({ claim_id: req.params.id, status: nextStatus, status_updated_at: now });
+    } catch (error) { db.exec("ROLLBACK;"); throw error; }
   });
 
   router.post("/claims/:id/customer/documents", (req,res)=>{
@@ -342,6 +523,146 @@ export function createRouter(
       db.prepare("INSERT INTO audit_log (entity_type,entity_id,action,actor,payload_json,at) VALUES ('claim',?,'estimate_added','customer',?,?)").run(req.params.id,JSON.stringify({count:inserted}),now);db.exec("COMMIT;");res.status(201).json({estimate_items:estimate,recorded_at:now});
     }catch(error){db.exec("ROLLBACK;");throw error;}
   });
+
+  router.post(
+    "/claims/:id/customer/documents/upload",
+    express.raw({
+      type: ["multipart/form-data", "image/jpeg", "image/png", "image/webp", "application/pdf", "application/octet-stream"],
+      limit: photoLimit + 65536,
+    }),
+    (req, res) => {
+      const policyNo = req.query.policy_no;
+      const regNo = req.query.reg_no;
+      const docType = typeof req.query.doc_type === "string" ? req.query.doc_type.trim().toUpperCase() : "";
+      if (!isStr(policyNo) || !isStr(regNo) || !isClaimOwnedByPolicy(db, req.params.id, policyNo, regNo)) {
+        res.status(403).json({ error: "Verify the policy number and vehicle registration to upload documents" });
+        return;
+      }
+      if (!(DOC_UPLOAD_TYPES as readonly unknown[]).includes(docType)) {
+        res.status(400).json({ error: "Invalid document type for file upload" });
+        return;
+      }
+      const claim = db
+        .prepare("SELECT claim_id, policy_no FROM claims WHERE claim_id=?")
+        .get(req.params.id) as Row | undefined;
+      if (!claim) {
+        res.status(404).json({ error: "Claim not found" });
+        return;
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: "Upload a PDF, JPEG, PNG or WebP file up to 8 MB" });
+        return;
+      }
+      const rawCt = req.headers["content-type"] ?? "";
+      let fileBuffer = req.body;
+      let originalName = "";
+      if (rawCt.toLowerCase().startsWith("multipart/form-data")) {
+        const parsed = parseMultipartFile(req.body, rawCt);
+        if (!parsed) {
+          res.status(400).json({ error: "Multipart upload must include a file field" });
+          return;
+        }
+        fileBuffer = parsed.buffer;
+        originalName = parsed.fileName;
+      } else if (typeof req.query.file_name === "string") {
+        originalName = basename(req.query.file_name);
+      }
+
+      if (fileBuffer.length === 0 || fileBuffer.length > photoLimit) {
+        res.status(400).json({ error: "Upload a PDF, JPEG, PNG or WebP file up to 8 MB" });
+        return;
+      }
+      const verifiedMime = detectVerifiedMime(fileBuffer);
+      if (!verifiedMime) {
+        res.status(400).json({ error: "Only verified PDF, JPEG, PNG or WebP files are accepted" });
+        return;
+      }
+
+      mkdirSync(photoDir, { recursive: true });
+      const extMap: Record<NonNullable<ReturnType<typeof detectVerifiedMime>>, string> = {
+        "application/pdf": "pdf",
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+      };
+      const ext = extMap[verifiedMime];
+      const safeOriginal = basename(originalName).replace(/[^\w.\-() ]+/g, "_").slice(0, 120);
+      const displayName =
+        safeOriginal && /\.(pdf|jpe?g|png|webp)$/i.test(safeOriginal)
+          ? safeOriginal
+          : `${docType.toLowerCase()}.${ext}`;
+      const storedFile = `${randomUUID()}.${ext}`;
+      const targetPath = resolve(photoDir, storedFile);
+      if (!targetPath.startsWith(photoDir + "/") && !targetPath.startsWith(photoDir + "\\")) {
+        res.status(400).json({ error: "Invalid storage path" });
+        return;
+      }
+
+      const previousDoc = db
+        .prepare("SELECT stored_path FROM claim_documents WHERE claim_id=? AND doc_type=?")
+        .get(req.params.id, docType) as { stored_path?: string | null } | undefined;
+      const oldStoredPath = previousDoc?.stored_path ?? null;
+
+      writeFileSync(targetPath, fileBuffer, { flag: "wx" });
+      const uploadedAt = istNow();
+      try {
+        db.exec("BEGIN;");
+        db.prepare(
+          `INSERT INTO claim_documents (claim_id, doc_type, file_name, stored_path, mime_type, size_bytes, uploaded_at, validation_status, review_remark, reviewed_at, reviewed_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)
+           ON CONFLICT(claim_id, doc_type) DO UPDATE SET
+             file_name=excluded.file_name,
+             stored_path=excluded.stored_path,
+             mime_type=excluded.mime_type,
+             size_bytes=excluded.size_bytes,
+             uploaded_at=excluded.uploaded_at,
+             validation_status='pending',
+             review_remark=NULL,
+             reviewed_at=NULL,
+             reviewed_by=NULL`,
+        ).run(req.params.id, docType, displayName, storedFile, verifiedMime, fileBuffer.length, uploadedAt);
+
+        const row = db
+          .prepare("SELECT id, doc_type, file_name, stored_path, mime_type, size_bytes, uploaded_at, validation_status FROM claim_documents WHERE claim_id=? AND doc_type=?")
+          .get(req.params.id, docType) as Row;
+        const noteText = `Customer uploaded ${docType.replaceAll("_", " ")} (${displayName}) — awaiting officer review`;
+        db.prepare(
+          "INSERT INTO claim_status_history (claim_id,from_status,to_status,actor,note,changed_at) SELECT claim_id,status,status,'customer',?,? FROM claims WHERE claim_id=?",
+        ).run(noteText, uploadedAt, req.params.id);
+        db.prepare(
+          "INSERT INTO audit_log (entity_type,entity_id,action,actor,payload_json,at) VALUES ('claim',?,'document_uploaded','customer',?,?)",
+        ).run(
+          req.params.id,
+          JSON.stringify({
+            doc_id: row.id,
+            doc_type: docType,
+            file_name: displayName,
+            mime_type: verifiedMime,
+            size_bytes: fileBuffer.length,
+          }),
+          uploadedAt,
+        );
+        db.exec("COMMIT;");
+
+        if (oldStoredPath) {
+          const oldPath = resolve(photoDir, basename(oldStoredPath));
+          if (oldPath.startsWith(photoDir + "/") || oldPath.startsWith(photoDir + "\\")) {
+            try { unlinkSync(oldPath); } catch {}
+          }
+        }
+
+        const regCanonical = String(regNo);
+        res.status(201).json({
+          document: sanitizeDocDto(row, req.params.id, String(claim.policy_no), regCanonical, false),
+          recorded_at: uploadedAt,
+        });
+      } catch (error) {
+        try { db.exec("ROLLBACK;"); } catch {}
+        try { unlinkSync(targetPath); } catch {}
+        throw error;
+      }
+    },
+  );
 
   router.post("/claims/:id/photos", express.raw({ type: ["image/jpeg", "image/png", "image/webp", "multipart/form-data"], limit: photoLimit + 65536 }), (req, res) => {
     const policyNo=req.query.policy_no, regNo=req.query.reg_no;
@@ -376,8 +697,13 @@ export function createRouter(
       db.exec("BEGIN;");
       const uploadedAt = istNow();
       const tx = db.prepare("INSERT INTO claim_photos (claim_id,file_name,stored_path,mime_type,size_bytes,uploaded_at) VALUES (?,?,?,?,?,?)").run(req.params.id, displayName, file, mime, fileBuffer.length, uploadedAt);
-      // Photo evidence satisfies PHOTOS while retaining any seeded/document row.
-      db.prepare("INSERT OR IGNORE INTO claim_documents (claim_id,doc_type) VALUES (?, 'PHOTOS')").run(req.params.id);
+      db.prepare(
+        `INSERT INTO claim_documents (claim_id,doc_type) VALUES (?, 'PHOTOS')
+         ON CONFLICT(claim_id, doc_type) DO UPDATE SET
+           validation_status = CASE WHEN validation_status IN ('unclear', 'needs_reupload', 'duplicate', 'irrelevant') THEN 'pending' ELSE validation_status END,
+           reviewed_at = CASE WHEN validation_status IN ('unclear', 'needs_reupload', 'duplicate', 'irrelevant') THEN NULL ELSE reviewed_at END,
+           reviewed_by = CASE WHEN validation_status IN ('unclear', 'needs_reupload', 'duplicate', 'irrelevant') THEN NULL ELSE reviewed_by END`,
+      ).run(req.params.id);
       db.prepare("INSERT INTO claim_status_history (claim_id,from_status,to_status,actor,note,changed_at) SELECT claim_id,status,status,'customer','Customer uploaded damage photos',? FROM claims WHERE claim_id=?").run(uploadedAt,req.params.id);
       db.prepare("INSERT INTO audit_log (entity_type,entity_id,action,actor,payload_json,at) VALUES ('claim',?,'photo_uploaded','customer',?,?)").run(req.params.id,JSON.stringify({photo_id:Number(tx.lastInsertRowid),file_name:displayName}),uploadedAt);
       db.exec("COMMIT;");
@@ -626,7 +952,22 @@ export function createRouter(
     }
 
     const updated = db.prepare(`SELECT ${selectCols} FROM ${table} WHERE id=?`).get(targetId) as Row;
-    res.json(kind === "photo" ? { photo: updated } : { document: updated });
+    if (kind === "photo") {
+      res.json({ photo: updated });
+      return;
+    }
+    const claimPolicy = db
+      .prepare("SELECT c.policy_no, p.vehicle_reg_no FROM claims c JOIN policies p ON p.policy_no = c.policy_no WHERE c.claim_id=?")
+      .get(claimId) as { policy_no: string; vehicle_reg_no: string } | undefined;
+    res.json({
+      document: sanitizeDocDto(
+        updated,
+        claimId,
+        claimPolicy?.policy_no ?? "",
+        claimPolicy?.vehicle_reg_no ?? "",
+        true,
+      ),
+    });
   }
 
   router.patch("/claims/:id/photos/:photoId/validation", (req, res) => {
@@ -755,17 +1096,23 @@ export function createRouter(
 
       // Optional garage — must exist when supplied.
       let garageId: string | null = null;
+      let garageName: string | null = null;
+      let garageNetwork: boolean | null = null;
       if (body.garage_id !== undefined && body.garage_id !== null) {
         if (!isStr(body.garage_id)) {
           res.status(400).json({ error: "garage_id must be a string" });
           return;
         }
-        const garage = db.prepare("SELECT garage_id FROM garages WHERE garage_id = ?").get(body.garage_id);
+        const garage = db
+          .prepare("SELECT garage_id, name, network FROM garages WHERE garage_id = ?")
+          .get(body.garage_id) as { garage_id: string; name: string; network: number } | undefined;
         if (!garage) {
           res.status(400).json({ error: `Unknown garage_id: ${body.garage_id}` });
           return;
         }
-        garageId = body.garage_id;
+        garageId = garage.garage_id;
+        garageName = garage.name;
+        garageNetwork = garage.network === 1;
       }
 
       // Optional supporting documents — stored only if supplied, deduplicated cleanly.
@@ -797,8 +1144,12 @@ export function createRouter(
       }
 
       const policy = db
-        .prepare("SELECT policy_no, vehicle_reg_no FROM policies WHERE UPPER(TRIM(policy_no)) = ?")
-        .get(normPolicy(policyNo)) as { policy_no: string; vehicle_reg_no: string } | undefined;
+        .prepare(
+          `SELECT policy_no, vehicle_reg_no, vehicle_first_reg_date, idv_inr, start_date, end_date,
+                  zero_dep_addon, ncb_percent, base_od_premium_inr
+           FROM policies WHERE UPPER(TRIM(policy_no)) = ?`,
+        )
+        .get(normPolicy(policyNo)) as (PolicyRecord & { vehicle_reg_no: string }) | undefined;
       if (!policy) {
         res.status(422).json({ error: `Unknown policy_no: ${policyNo}` });
         return;
@@ -850,8 +1201,28 @@ export function createRouter(
         options.translationConfig,
       );
 
+      const triage = evaluateClaimTriage(db, {
+        claim_id: claimId,
+        policy,
+        garage_network: garageNetwork,
+        garage_name: garageName,
+        claim_type: claimType,
+        incident_date: incidentDate,
+        reported_at: reportedAt,
+        driver_had_valid_licence: declarations.driver_had_valid_licence,
+        alcohol_involved: declarations.alcohol_involved,
+        commercial_use: declarations.commercial_use,
+        cause: declarations.cause.trim(),
+        documents_submitted: uniqueDocs,
+        estimate: ((estimate as EstimateLineInput[]) ?? []).map((e) => ({
+          item: String(e.item).trim(),
+          part_type: String(e.part_type),
+          amount_inr: Number(e.amount_inr),
+        })),
+      });
+
       let pendingJobId: number | null = null;
-      // Atomic: claim + optional children + initial history + optional translation job + audit_log commit together.
+      // Atomic: claim + children + Level 2 triage/outbox + optional translation job + audit_log commit together.
       db.exec("BEGIN;");
       try {
         db.prepare(
@@ -861,15 +1232,20 @@ export function createRouter(
              cause, status, status_updated_at, reminders_sent, last_reminder_at,
              approved_amount_inr, created_at,
              source_language, original_description, english_translation,
-             translation_status, translation_error, translation_warning, translated_at, translation_provider, damaged_areas_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUBMITTED', ?, 0, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             translation_status, translation_error, translation_warning, translated_at, translation_provider, damaged_areas_json,
+             triage_rule, triage_reason, flags_json, estimated_payable_inr, ncb_at_stake_inr, depreciation_breakdown_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           claimId, policy.policy_no, garageId, claimType, incidentDate, reportedAt,
           cleanDescription,
           declarations.driver_had_valid_licence ? 1 : 0,
           declarations.alcohol_involved ? 1 : 0,
           declarations.commercial_use ? 1 : 0,
-          declarations.cause.trim(), now, now,
+          declarations.cause.trim(),
+          triage.status,
+          now,
+          triage.status === "FAST_TRACK_APPROVED" ? triage.estimated_payable_inr : null,
+          now,
           translation.source_language,
           translation.original_description,
           translation.english_translation,
@@ -879,6 +1255,12 @@ export function createRouter(
           translation.translated_at,
           translation.translation_provider,
           damagedAreasJson,
+          triage.triage_rule,
+          triage.triage_reason,
+          JSON.stringify(triage.flags),
+          triage.estimated_payable_inr,
+          triage.ncb_at_stake_inr,
+          JSON.stringify(triage.breakdown),
         );
         if (translation.needsAsyncJob) {
           const jobTx = db
@@ -897,9 +1279,20 @@ export function createRouter(
             "INSERT OR IGNORE INTO claim_estimate_items (claim_id, item, part_type, amount_inr) VALUES (?, ?, ?, ?)",
           ).run(claimId, (e.item as string).trim(), e.part_type as string, e.amount_inr as number);
         }
+        for (const notif of triage.notifications) {
+          db.prepare(
+            "INSERT INTO notification_outbox (claim_id, recipient, template, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'SENT', ?)",
+          ).run(claimId, notif.recipient, notif.template, JSON.stringify({ detail: notif.detail }), now);
+        }
         db.prepare(
-          "INSERT INTO claim_status_history (claim_id, from_status, to_status, actor, note, changed_at) VALUES (?, NULL, 'SUBMITTED', 'customer', 'claim filed', ?)",
-        ).run(claimId, now);
+          "INSERT INTO claim_status_history (claim_id, from_status, to_status, actor, note, customer_message, changed_at) VALUES (?, NULL, ?, 'system', ?, ?, ?)",
+        ).run(
+          claimId,
+          triage.status,
+          triage.triage_reason,
+          triage.status === "REJECT_RECOMMENDED" ? null : "Claim submitted and assessed.",
+          now,
+        );
         db.prepare(
           "INSERT INTO audit_log (entity_type, entity_id, action, actor, payload_json, at) VALUES ('claim', ?, 'claim_created', 'customer', ?, ?)",
         ).run(
@@ -909,6 +1302,10 @@ export function createRouter(
             claim_type: claimType,
             garage_id: garageId,
             documents_submitted: uniqueDocs,
+            triage_rule: triage.triage_rule,
+            triaged_status: triage.status,
+            flags: triage.flags,
+            estimated_payable_inr: triage.estimated_payable_inr,
             source_language: translation.source_language,
             translation_status: translation.translation_status,
             translation_job_id: pendingJobId ?? undefined,
@@ -930,7 +1327,15 @@ export function createRouter(
 
       res.status(201).json({
         claim_id: claimId,
-        status: "SUBMITTED",
+        status: triage.status,
+        flags: triage.flags,
+        estimated_payable_inr: triage.estimated_payable_inr,
+        missing_documents: triage.missing_documents,
+        notifications: triage.notification_templates,
+        triage_rule: triage.triage_rule,
+        triage_reason: triage.triage_reason,
+        ncb_at_stake_inr: triage.ncb_at_stake_inr,
+        depreciation_breakdown: triage.breakdown,
         status_updated_at: now,
         policy_no: policy.policy_no,
         garage_id: garageId,
@@ -1085,9 +1490,12 @@ export function createRouter(
     const estimateItems = db
       .prepare("SELECT id, item, part_type, amount_inr FROM claim_estimate_items WHERE claim_id = ? ORDER BY id")
       .all(claimId);
-    const documents = db
+    const rawDocuments = db
       .prepare("SELECT id, doc_type, file_name, stored_path, mime_type, size_bytes, uploaded_at, validation_status, review_remark, reviewed_at, reviewed_by FROM claim_documents WHERE claim_id = ? ORDER BY id")
-      .all(claimId);
+      .all(claimId) as Row[];
+    const documents = rawDocuments.map((doc) =>
+      sanitizeDocDto(doc, claimId, String(claim.policy_no), String(claim.vehicle_reg_no), true),
+    );
     const photos = (db
       .prepare("SELECT id, file_name, mime_type, size_bytes, uploaded_at, validation_status, review_remark, reviewed_at, reviewed_by FROM claim_photos WHERE claim_id = ? ORDER BY id")
       .all(claimId) as Row[]).map((photo) => ({ ...photo, url: `/api/claims/${claimId}/evidence/${photo.id}?policy_no=${encodeURIComponent(String(claim.policy_no))}&reg_no=${encodeURIComponent(String(claim.vehicle_reg_no))}` }));
@@ -1110,6 +1518,33 @@ export function createRouter(
       payload: entry.payload_json ? JSON.parse(String(entry.payload_json)) : null,
       at: entry.at,
     }));
+    const outbox = db
+      .prepare("SELECT id, recipient, template, payload_json, status, created_at FROM notification_outbox WHERE claim_id = ? ORDER BY created_at DESC, id DESC")
+      .all(claimId) as Row[];
+    const presentSet = new Set((documents as Row[]).map((d) => String(d.doc_type)));
+    if (photos.length > 0) presentSet.add("PHOTOS");
+    const policyForEval = db
+      .prepare("SELECT policy_no, vehicle_first_reg_date, idv_inr, start_date, end_date, zero_dep_addon, ncb_percent, base_od_premium_inr FROM policies WHERE policy_no=?")
+      .get(String(claim.policy_no)) as unknown as PolicyRecord;
+    const liveEval = evaluateClaimTriage(db, {
+      claim_id: claimId,
+      policy: policyForEval,
+      garage_network: claim.garage_id ? claim.garage_network === 1 : null,
+      garage_name: (claim.garage_name as string | null) ?? null,
+      claim_type: String(claim.claim_type),
+      incident_date: String(claim.incident_date),
+      reported_at: String(claim.reported_at),
+      driver_had_valid_licence: claim.driver_had_valid_licence === 1,
+      alcohol_involved: claim.alcohol_involved === 1,
+      commercial_use: claim.commercial_use === 1,
+      cause: String(claim.cause),
+      documents_submitted: Array.from(presentSet),
+      estimate: estimateItems as unknown as EstimateLineInput[],
+    });
+    const resolvedFlags = claim.flags_json ? JSON.parse(String(claim.flags_json)) : liveEval.flags;
+    const resolvedBreakdown = claim.depreciation_breakdown_json
+      ? JSON.parse(String(claim.depreciation_breakdown_json))
+      : liveEval.breakdown;
     res.json({
       claim: {
         ...intBool(claim, [...CLAIM_BOOLS, "zero_dep_addon", "garage_network"]),
@@ -1123,6 +1558,27 @@ export function createRouter(
       history,
       notes,
       audit_trail: auditTrail,
+      triage: {
+        rule: claim.triage_rule ?? liveEval.triage_rule,
+        reason: claim.triage_reason ?? liveEval.triage_reason,
+        flags: resolvedFlags,
+        estimated_payable_inr:
+          typeof claim.estimated_payable_inr === "number"
+            ? claim.estimated_payable_inr
+            : liveEval.estimated_payable_inr,
+        deductible_inr: liveEval.deductible_inr,
+        ncb_at_stake_inr:
+          typeof claim.ncb_at_stake_inr === "number"
+            ? claim.ncb_at_stake_inr
+            : liveEval.ncb_at_stake_inr,
+        zero_dep_applied: liveEval.zero_dep_applied,
+        car_age_months: liveEval.car_age_months,
+        breakdown: resolvedBreakdown,
+      },
+      notifications: outbox.map((n) => ({
+        ...n,
+        payload: n.payload_json ? JSON.parse(String(n.payload_json)) : null,
+      })),
     });
   });
 

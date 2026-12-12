@@ -298,4 +298,27 @@ export const migrations: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_translation_jobs_status ON translation_jobs(status);
     `,
   },
+  {
+    id: 8,
+    label: "add Level 2 triage, payout breakdown, and notification_outbox tables",
+    sql: `
+      ALTER TABLE claims ADD COLUMN triage_rule TEXT;
+      ALTER TABLE claims ADD COLUMN triage_reason TEXT;
+      ALTER TABLE claims ADD COLUMN flags_json TEXT;
+      ALTER TABLE claims ADD COLUMN estimated_payable_inr INTEGER;
+      ALTER TABLE claims ADD COLUMN ncb_at_stake_inr INTEGER;
+      ALTER TABLE claims ADD COLUMN depreciation_breakdown_json TEXT;
+
+      CREATE TABLE IF NOT EXISTS notification_outbox (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        claim_id     TEXT NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE,
+        recipient    TEXT NOT NULL CHECK (recipient IN ('customer','ops_lead')),
+        template     TEXT NOT NULL,
+        payload_json TEXT,
+        status       TEXT NOT NULL DEFAULT 'SENT',
+        created_at   TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_outbox_claim ON notification_outbox(claim_id);
+    `,
+  },
 ];

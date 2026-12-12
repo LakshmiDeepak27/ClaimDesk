@@ -6,6 +6,7 @@ import { getDb } from "./db.js";
 import { createRouter } from "./routes.js";
 import { resetDatabase } from "./reset.js";
 import { istNow } from "./time.js";
+import { runSlaJob } from "./triage.js";
 import type { TranslationProviderConfig } from "./translator.js";
 
 export function createApp(
@@ -52,6 +53,19 @@ export function createApp(
         status: "error",
         reset: false,
         detail: error instanceof Error ? error.message : "unknown error",
+      });
+    }
+  });
+
+  // On-demand SLA processor (Level 2 Part B5 / Part C API contract).
+  app.post("/api/admin/run-sla", (req, res) => {
+    try {
+      const givenNow = typeof req.body?.now === "string" ? req.body.now : undefined;
+      const result = runSlaJob(database, givenNow);
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : "SLA run failed",
       });
     }
   });

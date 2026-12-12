@@ -9,6 +9,7 @@ import { migrations } from "./schema.js";
 import { seedAll, type SeedCounts } from "./seed.js";
 
 const BUSINESS_TABLES = [
+  "notification_outbox",
   "translation_jobs",
   "translation_cache",
   "audit_log",

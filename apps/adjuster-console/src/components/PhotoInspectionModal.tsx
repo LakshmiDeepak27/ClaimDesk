@@ -31,12 +31,14 @@ export function PhotoInspectionModal({
     Math.min(Math.max(0, initialIndex), Math.max(0, photos.length - 1)),
   );
   const [zoom, setZoom] = useState(1);
+  const [rotation, setRotation] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   const current = photos[index];
 
   useEffect(() => {
     setZoom(1);
+    setRotation(0);
   }, [index]);
 
   useEffect(() => {
@@ -51,6 +53,8 @@ export function PhotoInspectionModal({
         setZoom((z) => Math.min(2.5, Number((z + 0.5).toFixed(1))));
       } else if (e.key === "-") {
         setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))));
+      } else if (e.key === "r" || e.key === "R") {
+        setRotation((r) => (r + 90) % 360);
       }
     };
     const onFsChange = () => {
@@ -132,6 +136,14 @@ export function PhotoInspectionModal({
                 +
               </button>
             </div>
+            <button
+              type="button"
+              className="ops-mini-btn"
+              onClick={() => setRotation((r) => (r + 90) % 360)}
+              title="Rotate 90° clockwise (R)"
+            >
+              Rotate 90°
+            </button>
             <button type="button" className="ops-mini-btn" onClick={() => void toggleFullscreen()}>
               {isFullscreen ? "Exit fullscreen" : "Fullscreen"}
             </button>
@@ -152,7 +164,7 @@ export function PhotoInspectionModal({
               src={current.url}
               alt={current.file_name}
               style={{
-                transform: `scale(${zoom})`,
+                transform: `rotate(${rotation}deg) scale(${zoom})`,
                 transformOrigin: "center center",
               }}
             />

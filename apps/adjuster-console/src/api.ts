@@ -76,7 +76,6 @@ export interface ClaimDocument {
   id: number;
   doc_type: DocType;
   file_name: string | null;
-  stored_path: string | null;
   mime_type?: string | null;
   size_bytes?: number | null;
   uploaded_at: string | null;
@@ -84,6 +83,43 @@ export interface ClaimDocument {
   review_remark: string | null;
   reviewed_at: string | null;
   reviewed_by: string | null;
+  has_file?: boolean;
+  file_url?: string | null;
+}
+
+export interface DepreciationLine {
+  item: string;
+  part_type: PartType;
+  gross_inr: number;
+  depreciation_rate: number;
+  depreciation_inr: number;
+  net_inr: number;
+}
+
+export interface TriageSummary {
+  rule: string;
+  reason: string;
+  flags: string[];
+  estimated_payable_inr: number;
+  deductible_inr: number;
+  ncb_at_stake_inr: number;
+  zero_dep_applied: boolean;
+  car_age_months: number;
+  breakdown: DepreciationLine[];
+}
+
+export interface OutboxNotification {
+  id: number;
+  recipient: "customer" | "ops_lead";
+  template: string;
+  payload: { detail?: string } | null;
+  status: string;
+  created_at: string;
+}
+
+export interface SlaActionResult {
+  now: string;
+  actions: Array<{ claim_id: string; action: "REMINDER_SENT" | "AUTO_CLOSED" | "SLA_BREACH" }>;
 }
 
 export interface ClaimNote {
@@ -140,6 +176,8 @@ export interface ClaimDetailResponse {
     payload: Record<string, unknown> | null;
     at: string;
   }>;
+  triage?: TriageSummary;
+  notifications?: OutboxNotification[];
 }
 
 async function opsFetch<T>(path: string, init?: RequestInit): Promise<T> {
@@ -259,5 +297,13 @@ export function validateClaimDocument(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+  });
+}
+
+export function runSlaNow(now?: string): Promise<SlaActionResult> {
+  return opsFetch<SlaActionResult>("/admin/run-sla", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(now ? { now } : {}),
   });
 }
