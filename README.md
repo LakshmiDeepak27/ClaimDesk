@@ -45,7 +45,10 @@ flowchart LR
   API --> DB[("SQLite: data/claimora.db")]
   API --> EV["Uploaded Evidence: data/evidence/"]
 ```
-
+| App | Hosted URL |
+|---|---|
+| Customer Portal | [Open Customer Portal](https://obscure-space-fortnight-r4r6495p5ppxhp4g-5173.app.github.dev) |
+| Claims Officer Console | [Open Claims Officer Console](https://obscure-space-fortnight-r4r6495p5ppxhp4g-5174.app.github.dev) |
 ## Rules Engine Organization (`apps/api/src/triage.ts`)
 
 1. **Document Checker (`B1`)**: Computes required and missing document tags per claim type (`accident`: `RC`, `DRIVING_LICENCE`, `REPAIR_ESTIMATE`, `PHOTOS`; `theft`: `RC`, `DRIVING_LICENCE`, `FIR`, `BOTH_KEYS`; `flood` / `glass`: `RC`, `PHOTOS`, `REPAIR_ESTIMATE`). Customer damage photo uploads count toward `PHOTOS`.
