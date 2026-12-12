@@ -42,9 +42,27 @@ export interface PolicyRecord {
   base_od_premium_inr: number;
 }
 
+export interface FlagDetail {
+  flag: string;
+  label: string;
+  explanation: string;
+  evidence: Record<string, unknown>;
+}
+
+export interface DecisionTraceEntry {
+  rule: string;
+  name: string;
+  condition: string;
+  reached: boolean;
+  matched: boolean;
+  outcome: string;
+  supporting_values: Record<string, unknown>;
+}
+
 export interface TriageEvaluation {
   status: string;
   flags: string[];
+  flag_details: FlagDetail[];
   estimated_payable_inr: number;
   gross_estimate_inr: number;
   depreciation_total_inr: number;
@@ -55,9 +73,12 @@ export interface TriageEvaluation {
   notification_templates: string[];
   triage_rule: string;
   triage_reason: string;
+  decision_trace: DecisionTraceEntry[];
+  evaluated_at: string;
   breakdown: DepreciationLine[];
   car_age_months: number;
   zero_dep_applied: boolean;
+  prior_approved_claims: number;
 }
 
 function parseYmd(ymd: string): [number, number, number] {
@@ -215,87 +236,236 @@ export function evaluateClaimTriage(
   // M-9: NCB at stake
   const ncbAtStakeInr = Math.round((policy.ncb_percent / 100) * policy.base_od_premium_inr);
 
-  // B2: Playbook flags
+  // B2: Playbook flags & supporting evidence
   const flags = new Set<string>();
+  const flagDetailMap = new Map<string, FlagDetail>();
   const daysSinceStart = diffDaysUtc(policy.start_date, params.incident_date);
   if (policyActive && daysSinceStart < 15) {
     flags.add("EARLY_CLAIM");
+    flagDetailMap.set("EARLY_CLAIM", {
+      flag: "EARLY_CLAIM",
+      label: "Early claim",
+      explanation: `Incident occurred ${daysSinceStart} day${daysSinceStart === 1 ? "" : "s"} after policy start (${policy.start_date}), under the 15-day early-claim threshold.`,
+      evidence: { days_since_policy_start: daysSinceStart, threshold_days: 15, policy_start: policy.start_date },
+    });
   }
   const reportedYmd = params.reported_at.slice(0, 10);
-  if (diffDaysUtc(params.incident_date, reportedYmd) > 7) {
+  const reportingDelayDays = diffDaysUtc(params.incident_date, reportedYmd);
+  if (reportingDelayDays > 7) {
     flags.add("LATE_INTIMATION");
+    flagDetailMap.set("LATE_INTIMATION", {
+      flag: "LATE_INTIMATION",
+      label: "Late intimation",
+      explanation: `Claim reported ${reportingDelayDays} days after the incident (${params.incident_date}), exceeding the 7-day threshold.`,
+      evidence: { reporting_delay_days: reportingDelayDays, threshold_days: 7, incident_date: params.incident_date, reported_date: reportedYmd },
+    });
   }
-  const hasDuplicate = existingPolicyClaims.some(
+  const nearbyDuplicate = existingPolicyClaims.find(
     (c) =>
       c.status !== "REJECTED" &&
       c.status !== "AUTO_CLOSED" &&
       Math.abs(diffDaysUtc(c.incident_date, params.incident_date)) <= 3,
   );
-  if (hasDuplicate) {
+  if (nearbyDuplicate) {
+    const gapDays = Math.abs(diffDaysUtc(nearbyDuplicate.incident_date, params.incident_date));
     flags.add("DUPLICATE_SUSPECTED");
+    flagDetailMap.set("DUPLICATE_SUSPECTED", {
+      flag: "DUPLICATE_SUSPECTED",
+      label: "Duplicate check",
+      explanation: `Another non-closed claim (${nearbyDuplicate.claim_id}) exists on policy ${policy.policy_no} within ${gapDays} day${gapDays === 1 ? "" : "s"} (threshold <= 3 days).`,
+      evidence: { matching_claim_id: nearbyDuplicate.claim_id, matching_incident_date: nearbyDuplicate.incident_date, day_gap: gapDays },
+    });
   }
   if (params.claim_type !== "theft" && grossEstimateInr > 0.75 * policy.idv_inr) {
+    const ratioPct = policy.idv_inr > 0 ? Math.round((grossEstimateInr / policy.idv_inr) * 100) : 0;
     flags.add("TOTAL_LOSS_CANDIDATE");
+    flagDetailMap.set("TOTAL_LOSS_CANDIDATE", {
+      flag: "TOTAL_LOSS_CANDIDATE",
+      label: "Total loss candidate",
+      explanation: `Gross repair estimate ₹${grossEstimateInr.toLocaleString("en-IN")} is ${ratioPct}% of IDV ₹${policy.idv_inr.toLocaleString("en-IN")}, strictly above 75%.`,
+      evidence: { gross_estimate_inr: grossEstimateInr, idv_inr: policy.idv_inr, threshold_inr: Math.round(0.75 * policy.idv_inr) },
+    });
   }
   if (estimatedPayableInr > 100_000) {
     flags.add("HIGH_VALUE");
+    flagDetailMap.set("HIGH_VALUE", {
+      flag: "HIGH_VALUE",
+      label: "High value",
+      explanation: `Estimated payout ₹${estimatedPayableInr.toLocaleString("en-IN")} strictly exceeds ₹1,00,000.`,
+      evidence: { estimated_payable_inr: estimatedPayableInr, threshold_inr: 100_000 },
+    });
   }
   if (zeroDepExhausted) {
     flags.add("ZERO_DEP_EXHAUSTED");
+    flagDetailMap.set("ZERO_DEP_EXHAUSTED", {
+      flag: "ZERO_DEP_EXHAUSTED",
+      label: "Zero-dep limit reached",
+      explanation: `Policy includes Zero-Dep add-on, but ${approvedInPolicyYear} prior approved claims in this policy period already used the 2-claim allowance; standard depreciation applied.`,
+      evidence: { prior_approved_claims: approvedInPolicyYear, zero_dep_limit: 2 },
+    });
   }
 
-  // B3: Triage rules R1–R8 (first match wins)
+  // B3: Triage rules R1–R8 (strict first match wins)
+  const isR1 = !policyActive;
+  const isR2 = policyActive && hasExclusion;
+  const isR3 = !isR1 && !isR2 && missingDocuments.length > 0;
+  const isR4 = !isR1 && !isR2 && !isR3 && (
+    params.claim_type === "theft" ||
+    flags.has("TOTAL_LOSS_CANDIDATE") ||
+    flags.has("HIGH_VALUE")
+  );
+  const reviewRiskFlags = ["EARLY_CLAIM", "LATE_INTIMATION", "DUPLICATE_SUSPECTED"].filter((f) =>
+    flags.has(f),
+  );
+  const isR5 = !isR1 && !isR2 && !isR3 && !isR4 && reviewRiskFlags.length > 0;
+  const isR6 = !isR1 && !isR2 && !isR3 && !isR4 && !isR5 && ncbAtStakeInr > 0 && estimatedPayableInr < ncbAtStakeInr;
+  const isR7 = !isR1 && !isR2 && !isR3 && !isR4 && !isR5 && !isR6 && estimatedPayableInr <= 25_000 && params.garage_network === true;
+
   let status = "MANUAL_REVIEW";
   let rule = "R8";
   let reason = "Requires standard manual officer review.";
 
-  if (!policyActive) {
+  if (isR1) {
     status = "REJECT_RECOMMENDED";
     rule = "R1";
     flags.add("POLICY_INACTIVE");
+    flagDetailMap.set("POLICY_INACTIVE", {
+      flag: "POLICY_INACTIVE",
+      label: "Policy inactive on incident date",
+      explanation: `Incident date ${params.incident_date} falls outside policy validity (${policy.start_date} to ${policy.end_date}).`,
+      evidence: { incident_date: params.incident_date, start_date: policy.start_date, end_date: policy.end_date },
+    });
     reason = `R1: Incident date ${params.incident_date} falls outside active policy period (${policy.start_date}–${policy.end_date}) → REJECT_RECOMMENDED (payout ₹0)`;
-  } else if (hasExclusion) {
+  } else if (isR2) {
     status = "REJECT_RECOMMENDED";
     rule = "R2";
     flags.add("EXCLUSION");
-    reason = `R2: Policy exclusion triggered (licence/alcohol/commercial/cause: ${params.cause}) → REJECT_RECOMMENDED (payout ₹0)`;
-  } else if (missingDocuments.length > 0) {
+    const excludedReasons: string[] = [];
+    if (!params.driver_had_valid_licence) excludedReasons.push("invalid driving licence");
+    if (params.alcohol_involved) excludedReasons.push("alcohol/drug involvement");
+    if (params.commercial_use) excludedReasons.push("commercial use on private policy");
+    if (EXCLUSION_CAUSES.has(normalizedCause)) excludedReasons.push(`excluded cause (${params.cause})`);
+    flagDetailMap.set("EXCLUSION", {
+      flag: "EXCLUSION",
+      label: "Policy exclusion applies",
+      explanation: `Exclusion criteria matched: ${excludedReasons.join(", ")}.`,
+      evidence: {
+        driver_had_valid_licence: params.driver_had_valid_licence,
+        alcohol_involved: params.alcohol_involved,
+        commercial_use: params.commercial_use,
+        cause: params.cause,
+      },
+    });
+    reason = `R2: Policy exclusion triggered (${excludedReasons.join(", ")}) → REJECT_RECOMMENDED (payout ₹0)`;
+  } else if (isR3) {
     status = "DOCS_PENDING";
     rule = "R3";
     reason = `R3: Missing required document(s): ${missingDocuments.join(", ")} → DOCS_PENDING`;
-  } else if (
-    params.claim_type === "theft" ||
-    flags.has("TOTAL_LOSS_CANDIDATE") ||
-    flags.has("HIGH_VALUE")
-  ) {
+  } else if (isR4) {
     status = "SENIOR_REVIEW";
     rule = "R4";
     reason = `R4: High-severity / theft / >₹1,00,000 claim (payout ₹${estimatedPayableInr.toLocaleString("en-IN")}) → SENIOR_REVIEW`;
-  } else if (
-    flags.has("EARLY_CLAIM") ||
-    flags.has("LATE_INTIMATION") ||
-    flags.has("DUPLICATE_SUSPECTED")
-  ) {
+  } else if (isR5) {
     status = "MANUAL_REVIEW";
     rule = "R5";
-    const matched = ["EARLY_CLAIM", "LATE_INTIMATION", "DUPLICATE_SUSPECTED"].filter((f) =>
-      flags.has(f),
-    );
-    reason = `R5: Risk flag(s) [${matched.join(", ")}] detected → MANUAL_REVIEW`;
-  } else if (ncbAtStakeInr > 0 && estimatedPayableInr < ncbAtStakeInr) {
+    reason = `R5: Risk flag(s) [${reviewRiskFlags.join(", ")}] detected → MANUAL_REVIEW`;
+  } else if (isR6) {
     status = "CUSTOMER_CONFIRMATION_PENDING";
     rule = "R6";
     flags.add("NCB_ADVISORY");
+    flagDetailMap.set("NCB_ADVISORY", {
+      flag: "NCB_ADVISORY",
+      label: "NCB advisory",
+      explanation: `Estimated payout ₹${estimatedPayableInr.toLocaleString("en-IN")} is lower than the ₹${ncbAtStakeInr.toLocaleString("en-IN")} No Claim Bonus at stake; customer confirmation required.`,
+      evidence: { estimated_payable_inr: estimatedPayableInr, ncb_at_stake_inr: ncbAtStakeInr, difference_inr: ncbAtStakeInr - estimatedPayableInr },
+    });
     reason = `R6: Estimated payout ₹${estimatedPayableInr.toLocaleString("en-IN")} < NCB at stake ₹${ncbAtStakeInr.toLocaleString("en-IN")} → CUSTOMER_CONFIRMATION_PENDING`;
-  } else if (estimatedPayableInr <= 25_000 && params.garage_network === true) {
+  } else if (isR7) {
     status = "FAST_TRACK_APPROVED";
     rule = "R7";
-    reason = `R7: Payout ₹${estimatedPayableInr.toLocaleString("en-IN")} ≤ ₹25,000, network garage (${params.garage_name ?? "network"}) → FAST_TRACK_APPROVED`;
+    reason = `R7: Fast-track approved because estimated payout is ₹${estimatedPayableInr.toLocaleString("en-IN")} (within ₹25,000) and ${params.garage_name ?? "selected garage"} is in the network.`;
   } else {
     status = "MANUAL_REVIEW";
     rule = "R8";
     reason = `R8: Payout ₹${estimatedPayableInr.toLocaleString("en-IN")} / outside fast-track network criteria → MANUAL_REVIEW`;
   }
+
+  const evaluatedAt = istNow();
+  const matchedIndex = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"].indexOf(rule);
+  const decisionTrace: DecisionTraceEntry[] = [
+    {
+      rule: "R1",
+      name: "Policy active coverage check",
+      condition: "Incident date within inclusive policy start and end dates",
+      reached: matchedIndex >= 0,
+      matched: rule === "R1",
+      outcome: "REJECT_RECOMMENDED",
+      supporting_values: { policy_active: policyActive, incident_date: params.incident_date, start_date: policy.start_date, end_date: policy.end_date },
+    },
+    {
+      rule: "R2",
+      name: "Policy exclusions check",
+      condition: "Invalid licence, alcohol/drugs, commercial use, or mechanical/electrical/wear-and-tear cause",
+      reached: matchedIndex >= 1,
+      matched: rule === "R2",
+      outcome: "REJECT_RECOMMENDED",
+      supporting_values: { has_exclusion: hasExclusion, cause: params.cause },
+    },
+    {
+      rule: "R3",
+      name: "Required documents completeness",
+      condition: "Any required document identifier missing for claim type",
+      reached: matchedIndex >= 2,
+      matched: rule === "R3",
+      outcome: "DOCS_PENDING",
+      supporting_values: { missing_documents: missingDocuments },
+    },
+    {
+      rule: "R4",
+      name: "High-severity escalation",
+      condition: "Theft claim, gross > 75% IDV (total-loss candidate), or payout > ₹1,00,000",
+      reached: matchedIndex >= 3,
+      matched: rule === "R4",
+      outcome: "SENIOR_REVIEW",
+      supporting_values: { claim_type: params.claim_type, gross_estimate_inr: grossEstimateInr, idv_inr: policy.idv_inr, estimated_payable_inr: estimatedPayableInr },
+    },
+    {
+      rule: "R5",
+      name: "Operational risk flag check",
+      condition: "Early claim (<15d), late intimation (>7d), or nearby duplicate suspicion (<=3d)",
+      reached: matchedIndex >= 4,
+      matched: rule === "R5",
+      outcome: "MANUAL_REVIEW",
+      supporting_values: { risk_flags: reviewRiskFlags },
+    },
+    {
+      rule: "R6",
+      name: "NCB trade-off check",
+      condition: "NCB at stake > ₹0 and estimated payout strictly below NCB at stake",
+      reached: matchedIndex >= 5,
+      matched: rule === "R6",
+      outcome: "CUSTOMER_CONFIRMATION_PENDING",
+      supporting_values: { estimated_payable_inr: estimatedPayableInr, ncb_at_stake_inr: ncbAtStakeInr },
+    },
+    {
+      rule: "R7",
+      name: "Fast-track approval eligibility",
+      condition: "Estimated payout <= ₹25,000 and selected garage is in network",
+      reached: matchedIndex >= 6,
+      matched: rule === "R7",
+      outcome: "FAST_TRACK_APPROVED",
+      supporting_values: { estimated_payable_inr: estimatedPayableInr, garage_network: params.garage_network === true, garage_name: params.garage_name },
+    },
+    {
+      rule: "R8",
+      name: "Default officer review",
+      condition: "Fallback when no higher-priority rule matches",
+      reached: matchedIndex >= 7,
+      matched: rule === "R8",
+      outcome: "MANUAL_REVIEW",
+      supporting_values: { estimated_payable_inr: estimatedPayableInr, garage_network: params.garage_network === true },
+    },
+  ];
 
   // B4: Notifications outbox (rejections never notified automatically)
   const notifications: Array<{ recipient: "customer" | "ops_lead"; template: string; detail: string }> = [
@@ -325,9 +495,11 @@ export function evaluateClaimTriage(
     });
   }
 
+  const flagList = Array.from(flags);
   return {
     status,
-    flags: Array.from(flags),
+    flags: flagList,
+    flag_details: flagList.map((f) => flagDetailMap.get(f)!).filter(Boolean),
     estimated_payable_inr: estimatedPayableInr,
     gross_estimate_inr: grossEstimateInr,
     depreciation_total_inr: depreciationTotalInr,
@@ -338,9 +510,12 @@ export function evaluateClaimTriage(
     notification_templates: notifications.map((n) => n.template),
     triage_rule: rule,
     triage_reason: reason,
+    decision_trace: decisionTrace,
+    evaluated_at: evaluatedAt,
     breakdown,
     car_age_months: carAgeMonths,
     zero_dep_applied: zeroDepApplied,
+    prior_approved_claims: approvedInPolicyYear,
   };
 }
 
@@ -351,15 +526,74 @@ function parseIstTimestampMs(ts: string): number {
   return Date.parse(withTime.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(withTime) ? withTime : `${withTime}+05:30`);
 }
 
+export interface ClaimSlaState {
+  hours_in_status: number;
+  reminders_sent: number;
+  last_reminder_at: string | null;
+  next_reminder_eligible: boolean;
+  next_reminder_at: string | null;
+  auto_close_eligible: boolean;
+  review_breached: boolean;
+}
+
+/**
+ * Deterministic SLA state metrics for a claim at a given timestamp.
+ * Assumption: one SLA_BREACH alert per review cycle (>= status_updated_at) prevents duplicate breach spam.
+ */
+export function computeClaimSlaState(
+  claim: { status: string; status_updated_at: string; reminders_sent: number; last_reminder_at: string | null },
+  givenNow?: string,
+): ClaimSlaState {
+  const nowIso = (givenNow?.trim() || istNow()).slice(0, 19);
+  const nowMs = parseIstTimestampMs(nowIso);
+  const statusUpdatedMs = parseIstTimestampMs(claim.status_updated_at);
+  const hoursInStatus = Number.isNaN(statusUpdatedMs) ? 0 : Math.max(0, Math.round((nowMs - statusUpdatedMs) / 3_600_000));
+  const refMs = claim.last_reminder_at ? parseIstTimestampMs(claim.last_reminder_at) : statusUpdatedMs;
+  const hoursSinceRef = Number.isNaN(refMs) ? 0 : (nowMs - refMs) / 3_600_000;
+  const nextReminderMs = Number.isNaN(refMs) ? null : refMs + 72 * 3_600_000;
+  const nextReminderAt =
+    claim.status === "DOCS_PENDING" && claim.reminders_sent < 3 && nextReminderMs !== null
+      ? new Date(nextReminderMs + 19_800_000).toISOString().slice(0, 19)
+      : null;
+
+  return {
+    hours_in_status: hoursInStatus,
+    reminders_sent: claim.reminders_sent,
+    last_reminder_at: claim.last_reminder_at,
+    next_reminder_eligible: claim.status === "DOCS_PENDING" && claim.reminders_sent < 3 && hoursSinceRef >= 72,
+    next_reminder_at: nextReminderAt,
+    auto_close_eligible:
+      claim.status === "DOCS_PENDING" && claim.reminders_sent >= 3 && (nowMs - statusUpdatedMs) / 86_400_000 >= 15,
+    review_breached:
+      (claim.status === "MANUAL_REVIEW" || claim.status === "SENIOR_REVIEW") &&
+      (nowMs - statusUpdatedMs) / 3_600_000 > 48,
+  };
+}
+
 export interface SlaActionResult {
   claim_id: string;
   action: "REMINDER_SENT" | "AUTO_CLOSED" | "SLA_BREACH";
 }
 
+let slaJobRunning = false;
+
 /**
  * Rule B5: Scheduled / on-demand SLA processor (S1, S2, S3).
+ * Uses an in-process overlap guard so scheduler ticks and manual runs never interleave.
  */
 export function runSlaJob(db: DatabaseSync, givenNow?: string): { now: string; actions: SlaActionResult[] } {
+  if (slaJobRunning) {
+    return { now: (givenNow?.trim() || istNow()).slice(0, 19), actions: [] };
+  }
+  slaJobRunning = true;
+  try {
+    return runSlaJobInternal(db, givenNow);
+  } finally {
+    slaJobRunning = false;
+  }
+}
+
+function runSlaJobInternal(db: DatabaseSync, givenNow?: string): { now: string; actions: SlaActionResult[] } {
   const nowIso = (givenNow?.trim() || istNow()).slice(0, 19);
   const nowMs = parseIstTimestampMs(nowIso);
   const actions: SlaActionResult[] = [];

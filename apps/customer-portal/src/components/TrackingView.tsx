@@ -100,6 +100,7 @@ export function TrackingView({
   const [copied, setCopied] = useState(false);
   const [showActivityLog, setShowActivityLog] = useState(false);
   const [showFullDetails, setShowFullDetails] = useState(false);
+  const [showItemizedPayout, setShowItemizedPayout] = useState(false);
   const [docBusy, setDocBusy] = useState<string | null>(null);
   const [estItem, setEstItem] = useState("");
   const [estPart, setEstPart] = useState<PartType>("metal");
@@ -399,18 +400,34 @@ export function TrackingView({
           {status === "CUSTOMER_CONFIRMATION_PENDING" && payout && (
             <section className="ncb-decision-card" aria-label="No-Claim Bonus confirmation">
               <div className="ncb-decision-head">
-                <span className="next-action-pill">Decision required</span>
-                <strong>Review your No-Claim Bonus (NCB) impact</strong>
+                <span className="next-action-pill">Your choice needed</span>
+                <strong>Should you continue or keep your No-Claim Bonus?</strong>
+              </div>
+              <div className="ncb-compare-grid">
+                <div>
+                  <small>Estimated claim payout</small>
+                  <strong className="tabular">{formatInr(payout.estimated_payable_inr)}</strong>
+                </div>
+                <div>
+                  <small>Renewal NCB discount lost</small>
+                  <strong className="tabular">{formatInr(payout.ncb_at_stake_inr)}</strong>
+                </div>
+                <div>
+                  <small>Net financial difference</small>
+                  <strong className="tabular is-diff">
+                    {formatInr(Math.max(0, payout.ncb_at_stake_inr - payout.estimated_payable_inr))} higher bonus
+                  </strong>
+                </div>
               </div>
               <p className="ncb-decision-copy">
-                Your estimated payable payout ({formatInr(payout.estimated_payable_inr)}) is lower than your{" "}
-                No-Claim Bonus renewal value at stake ({formatInr(payout.ncb_at_stake_inr)}). Would you like to
-                continue or withdraw to keep your bonus?
+                Your estimated insurance payout ({formatInr(payout.estimated_payable_inr)}) is lower than the No-Claim Bonus discount
+                at stake on your next policy renewal ({formatInr(payout.ncb_at_stake_inr)}). Choose whether to continue processing
+                this claim or withdraw and keep your renewal bonus intact.
               </p>
               <div className="ncb-decision-actions">
                 <button
                   type="button"
-                  className="btn-ncb-proceed"
+                  className="btn-ncb-choice"
                   disabled={ncbBusy !== null}
                   onClick={async () => {
                     setNcbBusy("proceed");
@@ -418,11 +435,11 @@ export function TrackingView({
                     setNcbBusy(null);
                   }}
                 >
-                  {ncbBusy === "proceed" ? "Submitting…" : "Proceed with claim"}
+                  {ncbBusy === "proceed" ? "Submitting…" : "Continue with claim"}
                 </button>
                 <button
                   type="button"
-                  className="btn-ncb-withdraw"
+                  className="btn-ncb-choice"
                   disabled={ncbBusy !== null}
                   onClick={async () => {
                     setNcbBusy("withdraw");
@@ -430,7 +447,7 @@ export function TrackingView({
                     setNcbBusy(null);
                   }}
                 >
-                  {ncbBusy === "withdraw" ? "Closing…" : "Withdraw & keep NCB"}
+                  {ncbBusy === "withdraw" ? "Closing…" : "Withdraw claim"}
                 </button>
               </div>
             </section>
@@ -466,36 +483,139 @@ export function TrackingView({
             </button>
           )}
 
-          {payout && (estimateItems.length > 0 || payout.estimated_payable_inr > 0) && (
-            <section className="payout-summary-card" aria-label="Estimated payout breakdown">
-              <div className="payout-head">
-                <div>
-                  <span className="payout-kicker">Estimated claim payout</span>
-                  <strong className="payout-big tabular">{formatInr(payout.estimated_payable_inr)}</strong>
+          {payout && claim && (claim.claim_type === "theft" || estimateItems.length > 0 || payout.estimated_payable_inr > 0) && (() => {
+            const grossTotal = payout.gross_estimate_inr ?? estimateTotal;
+            const depTotal = payout.depreciation_total_inr ?? payout.breakdown.reduce((s, b) => s + b.depreciation_inr, 0);
+            const customerShare = Math.max(0, grossTotal - payout.estimated_payable_inr);
+            const isTheft = claim.claim_type === "theft";
+            const insurerPct = isTheft
+              ? claim.idv_inr > 0 ? Math.min(100, Math.round((payout.estimated_payable_inr / claim.idv_inr) * 100)) : 100
+              : grossTotal > 0 ? Math.min(100, Math.round((payout.estimated_payable_inr / grossTotal) * 100)) : 0;
+
+            return (
+              <section className="payout-summary-card" aria-label="Your estimated payout">
+                <div className="payout-head">
+                  <div>
+                    <span className="payout-kicker">Your estimated payout</span>
+                    <strong className="payout-big tabular">{formatInr(payout.estimated_payable_inr)}</strong>
+                  </div>
+                  <span className={`payout-dep-badge ${payout.zero_dep_applied ? "is-zero" : ""}`}>
+                    {payout.zero_dep_applied ? "Zero-Dep Applied" : "Standard Depreciation"}
+                  </span>
                 </div>
-                <span className={`payout-dep-badge ${payout.zero_dep_applied ? "is-zero" : ""}`}>
-                  {payout.zero_dep_applied ? "Zero-Dep Applied" : "Standard Depreciation"}
-                </span>
+
+                {!isTheft && grossTotal > 0 && (
+                  <div className="payout-bar-wrap" aria-hidden="true">
+                    <div className="payout-bar-track">
+                      <div className="payout-bar-fill" style={{ width: `${insurerPct}%` }} />
+                    </div>
+                    <div className="payout-bar-labels">
+                      <span>Insurance share ({insurerPct}%)</span>
+                      <span>Your share ({100 - insurerPct}%)</span>
+                    </div>
+                  </div>
+                )}
+
+                {isTheft ? (
+                  <dl className="payout-rows-dl">
+                    <div>
+                      <dt>Insured Declared Value (IDV)</dt>
+                      <dd className="tabular">{formatInr(claim.idv_inr)}</dd>
+                    </div>
+                    <div>
+                      <dt>Compulsory deductible</dt>
+                      <dd className="tabular">−{formatInr(payout.deductible_inr)}</dd>
+                    </div>
+                    <div className="is-emphasis">
+                      <dt>Estimated insurance settlement</dt>
+                      <dd className="tabular">{formatInr(payout.estimated_payable_inr)}</dd>
+                    </div>
+                  </dl>
+                ) : (
+                  <dl className="payout-rows-dl">
+                    <div>
+                      <dt>Total repair estimate</dt>
+                      <dd className="tabular">{formatInr(grossTotal)}</dd>
+                    </div>
+                    <div>
+                      <dt>Depreciation deduction</dt>
+                      <dd className="tabular">−{formatInr(depTotal)}</dd>
+                    </div>
+                    <div>
+                      <dt>Compulsory deductible</dt>
+                      <dd className="tabular">−{formatInr(payout.deductible_inr)}</dd>
+                    </div>
+                    <div className="is-emphasis">
+                      <dt>Estimated insurance contribution</dt>
+                      <dd className="tabular">{formatInr(payout.estimated_payable_inr)}</dd>
+                    </div>
+                    <div>
+                      <dt>Remaining customer repair cost</dt>
+                      <dd className="tabular">{formatInr(customerShare)}</dd>
+                    </div>
+                  </dl>
+                )}
+
+                <p className="payout-zero-dep-note">
+                  {claim.zero_dep_addon
+                    ? payout.zero_dep_applied
+                      ? "Your Zero-Depreciation add-on covered standard part depreciation on this claim (up to 2 approved claims per policy year)."
+                      : `Your policy includes Zero-Dep, but ${payout.prior_approved_claims ?? 2} approved claims already used this policy year's limit, so standard part depreciation applies.`
+                    : "Standard age and part-type depreciation applies because this policy does not include a Zero-Depreciation add-on."}
+                </p>
+
+                {payout.breakdown.length > 0 && !isTheft && (
+                  <div className="payout-expand-wrap">
+                    <button
+                      type="button"
+                      className="btn-link-sm"
+                      onClick={() => setShowItemizedPayout((v) => !v)}
+                    >
+                      {showItemizedPayout ? "Hide itemized calculation" : `Show itemized calculation (${payout.breakdown.length})`}
+                    </button>
+                    {showItemizedPayout && (
+                      <ul className="payout-lines">
+                        {payout.breakdown.map((b, i) => (
+                          <li key={`${b.item}-${i}`}>
+                            <span>
+                              {b.item} <small>({b.part_type}, {Math.round(b.depreciation_rate * 100)}% dep.)</small>
+                            </span>
+                            <span className="tabular">
+                              {formatInr(b.net_inr)}
+                              {b.depreciation_inr > 0 && (
+                                <small className="payout-dep-sub"> −{formatInr(b.depreciation_inr)}</small>
+                              )}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                <p className="payout-disclaimer">
+                  Estimated figure based on your policy terms and currently submitted estimate—final payable amount is subject to inspection and verification.
+                </p>
+              </section>
+            );
+          })()}
+
+          {detail?.notifications && detail.notifications.length > 0 && (
+            <section className="customer-notifications-card" aria-label="Notifications sent">
+              <div className="section-head-row">
+                <strong>Claim notifications ({detail.notifications.length})</strong>
               </div>
-              <div className="payout-meta-row">
-                <span>Deductible: <b>{formatInr(payout.deductible_inr)}</b></span>
-                <span>NCB at stake: <b>{formatInr(payout.ncb_at_stake_inr)}</b></span>
-              </div>
-              {payout.breakdown.length > 0 && (
-                <ul className="payout-lines">
-                  {payout.breakdown.map((b, i) => (
-                    <li key={`${b.item}-${i}`}>
-                      <span>{b.item} <small>({b.part_type})</small></span>
-                      <span className="tabular">
-                        {formatInr(b.net_inr)}
-                        {b.depreciation_inr > 0 && (
-                          <small className="payout-dep-sub"> −{formatInr(b.depreciation_inr)} dep</small>
-                        )}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              <ul className="customer-notif-list">
+                {detail.notifications.slice(0, 5).map((n) => (
+                  <li key={n.id}>
+                    <div className="notif-top-line">
+                      <span className="notif-code-tag">{n.template.replaceAll("_", " ")}</span>
+                      <time>{formatIstDateTime(n.created_at)}</time>
+                    </div>
+                    <p>{n.payload?.detail ?? "Status update sent to your registered contact."}</p>
+                  </li>
+                ))}
+              </ul>
             </section>
           )}
 

@@ -321,4 +321,45 @@ export const migrations: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_outbox_claim ON notification_outbox(claim_id);
     `,
   },
+  {
+    id: 9,
+    label: "add structured decision trace, flag details, and payout metadata",
+    sql: `
+      ALTER TABLE claims ADD COLUMN flag_details_json TEXT;
+      ALTER TABLE claims ADD COLUMN decision_trace_json TEXT;
+      ALTER TABLE claims ADD COLUMN triage_evaluated_at TEXT;
+      ALTER TABLE claims ADD COLUMN gross_estimate_inr INTEGER;
+      ALTER TABLE claims ADD COLUMN depreciation_total_inr INTEGER;
+      ALTER TABLE claims ADD COLUMN prior_approved_claims INTEGER;
+      ALTER TABLE claims ADD COLUMN zero_dep_applied INTEGER;
+    `,
+  },
+  {
+    id: 10,
+    label: "copilot investigations with persisted tool traces and officer decisions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS copilot_investigations (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        claim_id        TEXT NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE,
+        officer_id      TEXT NOT NULL,
+        request_text    TEXT NOT NULL,
+        status          TEXT NOT NULL CHECK (status IN ('completed','failed','accepted','edited','dismissed')),
+        model           TEXT NOT NULL,
+        recommendation_json TEXT,
+        trace_json      TEXT NOT NULL,
+        iterations      INTEGER NOT NULL DEFAULT 0,
+        tool_calls      INTEGER NOT NULL DEFAULT 0,
+        error           TEXT,
+        created_at      TEXT NOT NULL,
+        decided_at      TEXT,
+        decision_note   TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_copilot_claim ON copilot_investigations(claim_id);
+    `,
+  },
+  {
+    id: 11,
+    label: "persist officer-edited copilot recommendations",
+    sql: `ALTER TABLE copilot_investigations ADD COLUMN edited_recommendation_json TEXT;`,
+  },
 ];

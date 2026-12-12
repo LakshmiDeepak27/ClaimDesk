@@ -41,8 +41,10 @@ let cachedDb: DatabaseSync | null = null;
 
 export function getDb(): DatabaseSync {
   if (cachedDb) return cachedDb;
-  mkdirSync(dataDir, { recursive: true });
-  const instance = new DatabaseSync(join(dataDir, "claimora.db"));
+  const dbPath = process.env.CLAIMDESK_DB_PATH ? process.env.CLAIMDESK_DB_PATH : join(dataDir, "claimora.db");
+  mkdirSync(dirname(dbPath), { recursive: true });
+  const instance = new DatabaseSync(dbPath);
+  instance.exec("PRAGMA busy_timeout = 5000;");
   instance.exec("PRAGMA journal_mode = WAL;");
   instance.exec("PRAGMA foreign_keys = ON;");
   migrate(instance);

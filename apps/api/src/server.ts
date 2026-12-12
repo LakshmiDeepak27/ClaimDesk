@@ -8,10 +8,15 @@ import { resetDatabase } from "./reset.js";
 import { istNow } from "./time.js";
 import { runSlaJob } from "./triage.js";
 import type { TranslationProviderConfig } from "./translator.js";
+import type { CopilotRouteOptions } from "./copilot/routes.js";
 
 export function createApp(
   database: DatabaseSync,
-  options: { photoDir?: string; translationConfig?: TranslationProviderConfig | null } = {},
+  options: {
+    photoDir?: string;
+    translationConfig?: TranslationProviderConfig | null;
+    copilot?: CopilotRouteOptions;
+  } = {},
 ): express.Express {
   const app = express();
   app.use(cors());
@@ -83,13 +88,34 @@ export function createApp(
   return app;
 }
 
+export function startSlaScheduler(
+  db: DatabaseSync,
+  intervalMs = Number(process.env.CLAIMDESK_SLA_INTERVAL_MS ?? 900_000),
+): ReturnType<typeof setInterval> | null {
+  if (!Number.isFinite(intervalMs) || intervalMs < 50) return null;
+  const timer = setInterval(() => {
+    try {
+      const res = runSlaJob(db);
+      if (res.actions.length > 0) {
+        console.log(`[sla] automated tick applied ${res.actions.length} action(s) at ${res.now}`);
+      }
+    } catch (err) {
+      console.error("[sla] scheduled tick failed:", err);
+    }
+  }, intervalMs);
+  timer.unref();
+  return timer;
+}
+
 const isEntrypoint =
   process.argv[1] !== undefined &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isEntrypoint) {
-  const app = createApp(getDb());
+  const db = getDb();
+  const app = createApp(db);
   const port = Number(process.env.PORT ?? 4000);
+  startSlaScheduler(db);
   app.listen(port, () => {
     console.log(`[api] listening on http://localhost:${port}`);
   });

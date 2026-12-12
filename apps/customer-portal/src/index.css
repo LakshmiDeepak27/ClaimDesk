@@ -2829,51 +2829,126 @@ progress {
 }
 
 .car-fallback-2d {
-  border-radius: 14px;
+  border-radius: 16px;
   border: 1px solid #e4ddf7;
-  background: radial-gradient(ellipse at 50% 50%, #ffffff 0%, #f5f1ff 82%);
-  padding: 10px 6px;
+  background: radial-gradient(ellipse at 50% 48%, #ffffff 0%, #f6f3ff 74%, #eee8ff 100%);
+  padding: 12px 8px;
   display: grid;
   place-items: center;
+  touch-action: manipulation;
 }
 
-.car-fallback-svg {
+.car-topdown-svg {
   width: 100%;
-  max-width: 360px;
+  max-width: 340px;
   height: auto;
   display: block;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
-.fallback-zone path,
-.fallback-zone rect {
-  fill: #f6f3ff;
-  stroke: #3b2d66;
-  stroke-width: 1.6;
+.car-axis-labels text {
+  fill: #64748b;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+}
+
+.car-part-group {
   cursor: pointer;
-  transition: fill 130ms ease, stroke 130ms ease;
+  outline: none;
 }
 
-.fallback-zone path.fallback-glass {
-  fill: #e0ecff;
+.car-part-base {
+  stroke: #475569;
+  stroke-width: 1.15;
+  stroke-linejoin: round;
+  transition: filter 140ms ease;
 }
 
-.fallback-zone rect.fallback-roof {
-  fill: #24194a;
-  stroke: #160b38;
+.kind-body .car-part-base {
+  fill: url(#carSilverBody);
 }
 
-.fallback-zone.is-hovered path,
-.fallback-zone.is-hovered rect {
-  fill: #e4d8ff;
-  stroke: #621eeb;
+.kind-trim .car-part-base {
+  fill: url(#carTrimSilver);
+}
+
+.kind-glass .car-part-base {
+  fill: url(#carGlass);
+  stroke: #0f172a;
+}
+
+.kind-headlight .car-part-base {
+  fill: url(#carHeadlight);
+  stroke: #64748b;
+}
+
+.kind-taillight .car-part-base {
+  fill: url(#carTaillight);
+  stroke: #7f1d1d;
+}
+
+.kind-wheel .car-part-base {
+  fill: url(#carWheelTire);
+  stroke: #0f172a;
+}
+
+.car-part-detail {
+  fill: none;
+  stroke: #64748b;
+  stroke-width: 0.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.55;
+}
+
+.kind-glass .car-part-detail {
+  stroke: rgba(255, 255, 255, 0.25);
+  opacity: 0.9;
+}
+
+.kind-wheel .car-part-detail {
+  stroke: rgba(148, 163, 184, 0.45);
+  opacity: 0.85;
+}
+
+.kind-headlight .car-part-detail {
+  stroke: #ffffff;
+  stroke-width: 1.4;
+  opacity: 0.85;
+}
+
+.kind-taillight .car-part-detail {
+  stroke: #fca5a5;
+  stroke-width: 1.4;
+  opacity: 0.85;
+}
+
+.car-part-overlay {
+  fill: transparent;
+  stroke: transparent;
   stroke-width: 2.2;
+  stroke-linejoin: round;
+  transition: fill 140ms ease, stroke 140ms ease;
 }
 
-.fallback-zone.is-damaged path,
-.fallback-zone.is-damaged rect {
-  fill: #c9b2ff;
+.car-part-group.is-hovered .car-part-overlay,
+.car-part-group:focus-visible .car-part-overlay {
+  fill: rgba(98, 30, 235, 0.14);
   stroke: #621eeb;
-  stroke-width: 2.5;
+}
+
+.car-part-group.is-selected .car-part-overlay {
+  fill: rgba(98, 30, 235, 0.28);
+  stroke: #621eeb;
+  stroke-width: 2.4;
+}
+
+.car-check-circle {
+  fill: #621eeb;
+  stroke: #ffffff;
+  stroke-width: 2;
 }
 
 .damaged-chips-wrap {
@@ -3695,6 +3770,191 @@ progress {
   gap: 14px;
   font-size: 13px;
   color: var(--navy-600);
+}
+
+.ncb-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+
+.ncb-compare-grid > div {
+  background: #ffffff;
+  border: 1px solid #e7ddfe;
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 3px;
+}
+
+.ncb-compare-grid small {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--navy-500);
+}
+
+.ncb-compare-grid strong {
+  font-size: 15px;
+  color: #160b38;
+}
+
+.ncb-compare-grid strong.is-diff {
+  color: #b45309;
+}
+
+.btn-ncb-choice {
+  min-height: 46px;
+  border-radius: 11px;
+  padding: 0 14px;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid #cbbcf9;
+  background: #ffffff;
+  color: #3b178c;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-ncb-choice:hover:not(:disabled) {
+  background: #f2edff;
+  border-color: #7c3aed;
+}
+
+.payout-bar-wrap {
+  display: grid;
+  gap: 5px;
+}
+
+.payout-bar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: #ede9fe;
+  overflow: hidden;
+}
+
+.payout-bar-fill {
+  height: 100%;
+  background: #621eeb;
+  border-radius: 999px;
+}
+
+.payout-bar-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--navy-500);
+}
+
+.payout-rows-dl {
+  margin: 0;
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid var(--navy-100);
+  padding-top: 10px;
+}
+
+.payout-rows-dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--navy-600);
+}
+
+.payout-rows-dl dt,
+.payout-rows-dl dd {
+  margin: 0;
+}
+
+.payout-rows-dl dd {
+  font-weight: 600;
+  color: var(--navy-900);
+}
+
+.payout-rows-dl > div.is-emphasis {
+  font-weight: 700;
+  color: #160b38;
+  padding: 6px 0 2px;
+  border-top: 1px dashed var(--navy-100);
+}
+
+.payout-rows-dl > div.is-emphasis dd {
+  color: #047857;
+}
+
+.payout-zero-dep-note {
+  margin: 2px 0 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: #f8f6ff;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--navy-700);
+}
+
+.payout-expand-wrap {
+  display: grid;
+  gap: 8px;
+}
+
+.payout-disclaimer {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--navy-500);
+}
+
+.customer-notifications-card {
+  background: #ffffff;
+  border: 1px solid var(--navy-100);
+  border-radius: 16px;
+  padding: 15px 16px;
+  display: grid;
+  gap: 10px;
+}
+
+.customer-notif-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.customer-notif-list li {
+  border: 1px solid var(--navy-100);
+  border-radius: 11px;
+  padding: 9px 11px;
+  display: grid;
+  gap: 4px;
+}
+
+.notif-top-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--navy-500);
+}
+
+.notif-code-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f2edff;
+  color: #5414d6;
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.03em;
+}
+
+.customer-notif-list p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--navy-800);
 }
 
 .payout-lines {

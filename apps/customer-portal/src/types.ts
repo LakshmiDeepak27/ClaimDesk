@@ -137,6 +137,14 @@ export interface CustomerMessageRecord {
   created_at: string;
 }
 
+export interface CustomerNotificationRecord {
+  id: number;
+  template: string;
+  payload: { detail?: string; [k: string]: unknown } | null;
+  status: string;
+  created_at: string;
+}
+
 export interface CustomerClaimDetail {
   claim: CustomerClaimSummary;
   history: HistoryRecord[];
@@ -145,11 +153,16 @@ export interface CustomerClaimDetail {
   estimate_items: EstimateItemRecord[];
   missing_documents: DocType[];
   customer_messages?: CustomerMessageRecord[];
+  notifications?: CustomerNotificationRecord[];
   payout_summary?: {
+    gross_estimate_inr?: number;
+    depreciation_total_inr?: number;
     estimated_payable_inr: number;
     deductible_inr: number;
     ncb_at_stake_inr: number;
     zero_dep_applied: boolean;
+    prior_approved_claims?: number;
+    car_age_months?: number;
     breakdown: PayoutBreakdownLine[];
   };
 }

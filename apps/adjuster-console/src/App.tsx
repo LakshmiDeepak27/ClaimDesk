@@ -21,6 +21,7 @@ import {
 } from "./api";
 import { DocumentInspectionModal, getDocLabel } from "./components/DocumentInspectionModal";
 import { EvidenceReviewSection } from "./components/EvidenceReviewSection";
+import { CopilotPanel } from "./components/CopilotPanel";
 import {
   AlertIcon,
   CameraIcon,
@@ -83,7 +84,19 @@ const REVIEW_STATUSES = new Set([
   "REJECT_RECOMMENDED",
 ]);
 
-const PART_TYPES: PartType[] = ["metal", "plastic", "glass", "rubber", "labour"];
+const PART_TYPES: PartType[] = ["metal", "plastic", "rubber", "fibreglass", "glass", "paint", "labour"];
+
+const RISK_FILTER_OPTIONS = [
+  "EARLY_CLAIM",
+  "LATE_INTIMATION",
+  "DUPLICATE_SUSPECTED",
+  "TOTAL_LOSS_CANDIDATE",
+  "HIGH_VALUE",
+  "ZERO_DEP_EXHAUSTED",
+  "NCB_ADVISORY",
+  "EXCLUSION",
+  "POLICY_INACTIVE",
+] as const;
 
 const LANG_LABELS: Record<string, string> = {
   en: "English",
@@ -169,7 +182,7 @@ interface PendingConfirm {
 }
 
 type InboxTab = "ALL" | "PENDING" | "REVIEW";
-type ReviewTab = "Overview" | "Evidence" | "Estimate" | "Policy" | "Activity";
+type ReviewTab = "Overview" | "Automation" | "Evidence" | "Estimate" | "Policy" | "Activity" | "Copilot";
 
 export default function App() {
   const [rows, setRows] = useState<QueueClaim[]>([]);
@@ -182,7 +195,12 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
   const [type, setType] = useState("");
-  const [sort, setSort] = useState("newest");
+  const [flagFilter, setFlagFilter] = useState("");
+  const [networkFilter, setNetworkFilter] = useState("");
+  const [slaRiskFilter, setSlaRiskFilter] = useState("");
+  const [sort, setSort] = useState("urgency");
+  const [showRuleTrace, setShowRuleTrace] = useState(false);
+  const [expandedFlag, setExpandedFlag] = useState<string | null>(null);
   const [selected, setSelected] = useState("");
   const [detail, setDetail] = useState<ClaimDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -214,7 +232,8 @@ export default function App() {
 
   // Evidence & history state
   const [timelineTab, setTimelineTab] = useState<"history" | "audit" | "notifications">("history");
-  const [reviewTab, setReviewTab] = useState<ReviewTab>("Evidence");
+  const [reviewTab, setReviewTab] = useState<ReviewTab>("Overview");
+  const [detailTick, setDetailTick] = useState(0);
   const [photoModalIndex, setPhotoModalIndex] = useState<number | null>(null);
   const [inspectDocId, setInspectDocId] = useState<number | null>(null);
   const [translating, setTranslating] = useState(false);
@@ -228,7 +247,15 @@ export default function App() {
     setError("");
     if (manual) setRefreshing(true);
     try {
-      const d = await fetchClaimsQueue({ search, status, type, sort });
+      const d = await fetchClaimsQueue({
+        search,
+        status,
+        type,
+        sort,
+        flag: flagFilter || undefined,
+        network: networkFilter || undefined,
+        sla_risk: slaRiskFilter || undefined,
+      });
       setRows(d.claims);
       setTotal(d.total ?? d.claims.length);
       setStatusCounts(d.status_counts ?? {});
@@ -238,7 +265,7 @@ export default function App() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [search, status, type, sort]);
+  }, [search, status, type, sort, flagFilter, networkFilter, slaRiskFilter]);
 
   useEffect(() => {
     const t = setTimeout(() => void loadQueue(), 160);
@@ -296,7 +323,7 @@ export default function App() {
     return () => {
       live = false;
     };
-  }, [selected, notice]);
+  }, [selected, notice, detailTick]);
 
   const currentIndex = useMemo(
     () => visibleRows.findIndex((r) => r.claim_id === selected),
@@ -669,6 +696,20 @@ export default function App() {
           <span className="ops-brand-sub">Operations workspace</span>
         </div>
         <div className="ops-top-right">
+          {(statusCounts.SLA_BREACH ?? 0) > 0 && (
+            <button
+              type="button"
+              className={`ops-sla-alert-pill ${slaRiskFilter === "breached" ? "active" : ""}`}
+              onClick={() => {
+                setStatus("");
+                setInboxTab("ALL");
+                setSlaRiskFilter((v) => (v === "breached" ? "" : "breached"));
+              }}
+            >
+              <ClockIcon className="icon-xs" />
+              <span>{statusCounts.SLA_BREACH} SLA breach</span>
+            </button>
+          )}
           <button
             type="button"
             className="ops-top-btn"
@@ -730,6 +771,10 @@ export default function App() {
               setSearch("");
               setStatus("");
               setType("");
+              setFlagFilter("");
+              setNetworkFilter("");
+              setSlaRiskFilter("");
+              setSort("urgency");
               void loadQueue(true);
             }}
           >
@@ -750,8 +795,20 @@ export default function App() {
         {/* Review inbox column */}
         <aside className="queue" aria-label="Claims queue">
           <div className="queue-header">
-            <h1>Review inbox</h1>
-            <p className="queue-subtitle">{workspaceCount} claims in workspace</p>
+            <div className="queue-header-row">
+              <div className="queue-title-wrap">
+                <h1>Review inbox</h1>
+                <span className="queue-count-badge tabular">{workspaceCount}</span>
+              </div>
+              <button
+                type="button"
+                className={`queue-filter-toggle ${showFiltersDrawer ? "active" : ""}`}
+                onClick={() => setShowFiltersDrawer((v) => !v)}
+              >
+                <FilterLinesIcon className="icon-xs" />
+                <span>Filters</span>
+              </button>
+            </div>
           </div>
 
           <div className="search-wrap">
@@ -780,24 +837,26 @@ export default function App() {
             <button
               type="button"
               role="tab"
-              aria-selected={inboxTab === "ALL" && !status}
-              className={`inbox-tab-pill ${inboxTab === "ALL" && !status ? "active" : ""}`}
+              aria-selected={inboxTab === "ALL" && !status && !slaRiskFilter}
+              className={`inbox-tab-pill ${inboxTab === "ALL" && !status && !slaRiskFilter ? "active" : ""}`}
               onClick={() => {
                 setInboxTab("ALL");
                 setStatus("");
+                setSlaRiskFilter("");
               }}
             >
-              <span>All claims</span>
+              <span>All</span>
               <em className="tab-count">{workspaceCount}</em>
             </button>
             <button
               type="button"
               role="tab"
-              aria-selected={inboxTab === "PENDING" && !status}
-              className={`inbox-tab-pill ${inboxTab === "PENDING" && !status ? "active" : ""}`}
+              aria-selected={inboxTab === "PENDING" && !status && !slaRiskFilter}
+              className={`inbox-tab-pill ${inboxTab === "PENDING" && !status && !slaRiskFilter ? "active" : ""}`}
               onClick={() => {
                 setInboxTab("PENDING");
                 setStatus("");
+                setSlaRiskFilter("");
               }}
             >
               <span>Pending</span>
@@ -806,16 +865,43 @@ export default function App() {
             <button
               type="button"
               role="tab"
-              aria-selected={inboxTab === "REVIEW" && !status}
-              className={`inbox-tab-pill ${inboxTab === "REVIEW" && !status ? "active" : ""}`}
+              aria-selected={inboxTab === "REVIEW" && !status && !slaRiskFilter}
+              className={`inbox-tab-pill ${inboxTab === "REVIEW" && !status && !slaRiskFilter ? "active" : ""}`}
               onClick={() => {
                 setInboxTab("REVIEW");
                 setStatus("");
+                setSlaRiskFilter("");
               }}
             >
               <span>Review</span>
               <em className="tab-count">{reviewCount}</em>
             </button>
+          </div>
+
+          <div className="inbox-micro-links" role="group" aria-label="Quick status filters">
+            {[
+              { label: "Docs", count: statusCounts.DOCS_PENDING ?? 0, st: "DOCS_PENDING" },
+              { label: "Manual", count: statusCounts.MANUAL_REVIEW ?? 0, st: "MANUAL_REVIEW" },
+              { label: "Senior", count: statusCounts.SENIOR_REVIEW ?? 0, st: "SENIOR_REVIEW" },
+              { label: "Fast-track", count: statusCounts.FAST_TRACK_APPROVED ?? 0, st: "FAST_TRACK_APPROVED" },
+              { label: "NCB", count: statusCounts.CUSTOMER_CONFIRMATION_PENDING ?? 0, st: "CUSTOMER_CONFIRMATION_PENDING" },
+            ].map((chip) => {
+              const active = status === chip.st && !slaRiskFilter;
+              return (
+                <button
+                  key={chip.label}
+                  type="button"
+                  className={`inbox-micro-link ${active ? "active" : ""}`}
+                  onClick={() => {
+                    setSlaRiskFilter("");
+                    setStatus(active ? "" : chip.st);
+                    setInboxTab("ALL");
+                  }}
+                >
+                  {chip.label} <span className="tabular">{chip.count}</span>
+                </button>
+              );
+            })}
           </div>
 
           {showFiltersDrawer && (
@@ -855,22 +941,72 @@ export default function App() {
                   />
                 </div>
               </div>
-              <div className="sort-label">
-                <span className="filter-field-label">Sort order</span>
-                <SelectDropdown
-                  size="sm"
-                  ariaLabel="Sort claims queue"
-                  value={sort}
-                  options={[
-                    { value: "newest", label: "Created: newest first" },
-                    { value: "oldest", label: "Created: oldest first" },
-                    { value: "status_updated_desc", label: "Status updated: recent" },
-                    { value: "status_updated_asc", label: "Status updated: oldest" },
-                    { value: "reported_desc", label: "Reported: newest" },
-                    { value: "reported_asc", label: "Reported: oldest" },
-                  ]}
-                  onChange={setSort}
-                />
+              <div className="filters">
+                <div className="filter-field">
+                  <span className="filter-field-label">Risk flag</span>
+                  <SelectDropdown
+                    size="sm"
+                    ariaLabel="Filter by risk flag"
+                    value={flagFilter}
+                    options={[
+                      { value: "", label: "All flags" },
+                      ...RISK_FILTER_OPTIONS.map((f) => ({ value: f, label: title(f) })),
+                    ]}
+                    onChange={setFlagFilter}
+                  />
+                </div>
+                <div className="filter-field">
+                  <span className="filter-field-label">Garage network</span>
+                  <SelectDropdown
+                    size="sm"
+                    ariaLabel="Filter by garage network"
+                    value={networkFilter}
+                    align="right"
+                    options={[
+                      { value: "", label: "All garages" },
+                      { value: "network", label: "Cashless network" },
+                      { value: "non_network", label: "Non-network" },
+                    ]}
+                    onChange={setNetworkFilter}
+                  />
+                </div>
+              </div>
+              <div className="filters">
+                <div className="filter-field">
+                  <span className="filter-field-label">SLA status</span>
+                  <SelectDropdown
+                    size="sm"
+                    ariaLabel="Filter by SLA risk"
+                    value={slaRiskFilter}
+                    options={[
+                      { value: "", label: "All SLAs" },
+                      { value: "breached", label: "Breached (>48h)" },
+                      { value: "at_risk", label: "Needs reminder / breached" },
+                    ]}
+                    onChange={setSlaRiskFilter}
+                  />
+                </div>
+                <div className="filter-field">
+                  <span className="filter-field-label">Sort order</span>
+                  <SelectDropdown
+                    size="sm"
+                    ariaLabel="Sort claims queue"
+                    value={sort}
+                    align="right"
+                    options={[
+                      { value: "urgency", label: "Urgency / priority" },
+                      { value: "age_desc", label: "Age: oldest first" },
+                      { value: "payout_desc", label: "Payout: highest first" },
+                      { value: "newest", label: "Created: newest first" },
+                      { value: "oldest", label: "Created: oldest first" },
+                      { value: "status_updated_desc", label: "Status updated: recent" },
+                      { value: "status_updated_asc", label: "Status updated: oldest" },
+                      { value: "reported_desc", label: "Reported: newest" },
+                      { value: "reported_asc", label: "Reported: oldest" },
+                    ]}
+                    onChange={setSort}
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -895,7 +1031,7 @@ export default function App() {
             <div className="queue-empty">
               <b>No matching claims</b>
               <span>Adjust search text or filter tab.</span>
-              {(search || status || type || inboxTab !== "ALL") && (
+              {(search || status || type || flagFilter || networkFilter || slaRiskFilter || inboxTab !== "ALL") && (
                 <button
                   type="button"
                   className="q-reset-btn"
@@ -903,6 +1039,9 @@ export default function App() {
                     setSearch("");
                     setStatus("");
                     setType("");
+                    setFlagFilter("");
+                    setNetworkFilter("");
+                    setSlaRiskFilter("");
                     setInboxTab("ALL");
                   }}
                 >
@@ -952,8 +1091,10 @@ export default function App() {
           ) : (
             <div className="claim-list">
               {visibleRows.map((r) => {
-                const rowRisk =
-                  !r.driver_had_valid_licence || r.alcohol_involved || r.commercial_use;
+                const riskCount = r.flags?.length ?? 0;
+                const rowRisk = Boolean(
+                  riskCount > 0 || !r.driver_had_valid_licence || r.alcohol_involved || r.commercial_use,
+                );
                 const age = formatAgeBadge(r.age_days ?? 0, r.status);
                 return (
                   <button
@@ -969,8 +1110,13 @@ export default function App() {
                     <div className="claim-card-id-row">
                       <strong>{r.claim_id}</strong>
                       <span className="claim-card-flags">
-                        {rowRisk && <span className="mini-risk-badge">Flag</span>}
-                        {r.source_language && r.source_language !== "en" && (
+                        {Boolean(r.sla_breached) && <span className="mini-sla-badge">SLA</span>}
+                        {rowRisk && (
+                          <span className="mini-risk-badge">
+                            {riskCount > 0 ? `${riskCount}F` : "Flag"}
+                          </span>
+                        )}
+                        {Boolean(r.source_language && r.source_language !== "en") && (
                           <span className="mini-lang-badge">
                             {String(r.source_language).toUpperCase()}
                           </span>
@@ -987,7 +1133,8 @@ export default function App() {
                       <span className={`status-dot s-${String(r.status).toLowerCase()}`}>
                         {formatInboxStatus(r.status)}
                       </span>
-                      <small className="claim-card-ev-hint">
+                      <small className="claim-card-ev-hint tabular">
+                        {typeof r.estimated_payable_inr === "number" ? `${formatInr(r.estimated_payable_inr)} · ` : ""}
                         {r.document_count}d · {r.photo_count}p
                       </small>
                     </div>
@@ -1074,6 +1221,12 @@ export default function App() {
                   [
                     { id: "Overview", label: "Overview", badge: null },
                     {
+                      id: "Automation",
+                      label: "Automation",
+                      badge: detail.triage?.rule ?? (detail.live_payout?.rule ? "Preview" : null),
+                      warn: Boolean(detail.sla?.review_breached || detail.triage?.flags?.length),
+                    },
+                    {
                       id: "Evidence",
                       label: "Evidence",
                       badge: missingDocs.length > 0 ? `${missingDocs.length} missing` : null,
@@ -1090,6 +1243,7 @@ export default function App() {
                       label: "Activity",
                       badge: String(detail.history.length + detail.audit_trail.length),
                     },
+                    { id: "Copilot", label: "Copilot", badge: null },
                   ] as const
                 ).map((tab) => (
                   <button
@@ -1113,6 +1267,255 @@ export default function App() {
               <div className="workspace-body">
                 {/* Left/Center Tab Content */}
                 <div className="workspace-main-col">
+                  {/* AUTOMATION TAB */}
+                  {reviewTab === "Automation" && (() => {
+                    const triage = detail.triage;
+                    const evalData = detail.live_payout ?? triage;
+                    const flagsList = triage?.flag_details ?? evalData?.flag_details ?? [];
+                    const traceList = triage?.decision_trace ?? evalData?.decision_trace ?? [];
+                    const sla = detail.sla;
+                    const grossInr = evalData?.gross_estimate_inr ?? estimateTotal;
+                    const depTotalInr = evalData?.depreciation_total_inr ?? (evalData?.breakdown ?? []).reduce((s, b) => s + b.depreciation_inr, 0);
+
+                    return (
+                      <div className="automation-stack">
+                        <section className="detail-card triage-summary-card" aria-label="Automated assessment summary">
+                          <div className="card-title">
+                            <div className="triage-title-group">
+                              <h2>Automated assessment</h2>
+                              {triage?.rule ? (
+                                <span className="triage-rule-pill">{triage.rule}</span>
+                              ) : (
+                                <span className="triage-rule-pill is-seeded">Seeded historical</span>
+                              )}
+                            </div>
+                            <span>
+                              {triage?.has_intake_trace
+                                ? `Evaluated ${triage.evaluated_at ?? c.created_at}`
+                                : "Historical record · Showing live rule preview"}
+                            </span>
+                          </div>
+                          {!triage?.has_intake_trace && (
+                            <p className="subtle seed-notice-banner">
+                              Seeded historical claim—original intake automation history is not fabricated. Below is the deterministic rules evaluation against current policy and claim data.
+                            </p>
+                          )}
+                          <p className="triage-reason-line">
+                            {triage?.reason ?? detail.live_payout?.reason ?? "Deterministic rule evaluation"}
+                          </p>
+                          <div className="automation-support-grid">
+                            <div>
+                              <small>Intake matched rule</small>
+                              <strong>{triage?.rule ?? "None (historical seed)"}</strong>
+                            </div>
+                            <div>
+                              <small>Current rule preview</small>
+                              <strong>{detail.live_payout?.rule ?? "—"}</strong>
+                            </div>
+                            <div>
+                              <small>Vehicle age at incident</small>
+                              <strong className="tabular">{evalData?.car_age_months ?? 0} months</strong>
+                            </div>
+                            <div>
+                              <small>Zero-Dep / prior claims</small>
+                              <strong>
+                                {evalData?.zero_dep_applied ? "Applied (0% dep)" : "Standard"} · {evalData?.prior_approved_claims ?? 0} prior
+                              </strong>
+                            </div>
+                          </div>
+
+                          {traceList.length > 0 && (
+                            <div className="trace-expand-block">
+                              <button
+                                type="button"
+                                className="ops-mini-btn"
+                                onClick={() => setShowRuleTrace((v) => !v)}
+                              >
+                                {showRuleTrace ? "Hide R1–R8 rule trace" : `Inspect R1–R8 rule evaluation trace (${traceList.length})`}
+                              </button>
+                              {showRuleTrace && (
+                                <div className="trace-table" role="region" aria-label="Rule evaluation trace">
+                                  {traceList.map((step) => (
+                                    <div
+                                      key={step.rule}
+                                      className={`trace-row ${step.matched ? "is-matched" : step.reached ? "is-reached" : "is-unreached"}`}
+                                    >
+                                      <div className="trace-rule-col">
+                                        <span className="trace-rule-id">{step.rule}</span>
+                                        <small>
+                                          {step.matched ? "MATCHED" : step.reached ? "Checked · false" : "Not reached"}
+                                        </small>
+                                      </div>
+                                      <div className="trace-body-col">
+                                        <strong>{step.name} → {title(step.outcome)}</strong>
+                                        <span>{step.condition}</span>
+                                        <code>{JSON.stringify(step.supporting_values)}</code>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </section>
+
+                        <section className="detail-card" aria-label="Risk assessment flags">
+                          <div className="card-title">
+                            <h2>Risk indicators ({flagsList.length})</h2>
+                            <span>Deterministic checks · Never automatic fraud verdicts</span>
+                          </div>
+                          {flagsList.length === 0 ? (
+                            <p className="subtle">No operational risk flags triggered for this claim.</p>
+                          ) : (
+                            <div className="flag-accordion-list">
+                              {flagsList.map((fd) => {
+                                const open = expandedFlag === fd.flag;
+                                return (
+                                  <div key={fd.flag} className="flag-accordion-item">
+                                    <button
+                                      type="button"
+                                      className="flag-accordion-trigger"
+                                      onClick={() => setExpandedFlag(open ? null : fd.flag)}
+                                    >
+                                      <span className={`triage-flag-pill ${fd.flag.includes("EXCLUSION") || fd.flag.includes("INACTIVE") || fd.flag.includes("DUPLICATE") ? "is-warn" : ""}`}>
+                                        {fd.flag}
+                                      </span>
+                                      <span className="flag-trigger-summary">{fd.explanation}</span>
+                                      <small>{open ? "Hide" : "Evidence"}</small>
+                                    </button>
+                                    {open && (
+                                      <div className="flag-accordion-body">
+                                        <code>{JSON.stringify(fd.evidence)}</code>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </section>
+
+                        {evalData && (
+                          <section className="detail-card" aria-label="Payout calculation breakdown">
+                            <div className="card-title">
+                              <h2>Payout calculation breakdown</h2>
+                              <span>Estimated payout distinct from officer approved amount</span>
+                            </div>
+                            <div className="triage-kpis payout-six-grid">
+                              <div>
+                                <small>Gross estimate</small>
+                                <b className="tabular">{formatInr(grossInr)}</b>
+                              </div>
+                              <div>
+                                <small>Depreciation</small>
+                                <b className="tabular">−{formatInr(depTotalInr)}</b>
+                              </div>
+                              <div>
+                                <small>Deductible</small>
+                                <b className="tabular">−{formatInr(evalData.deductible_inr)}</b>
+                              </div>
+                              <div>
+                                <small>Policy IDV cap</small>
+                                <b className="tabular">{formatInr(c.idv_inr)}</b>
+                              </div>
+                              <div>
+                                <small>Estimated payable</small>
+                                <b className="tabular">{formatInr(evalData.estimated_payable_inr)}</b>
+                              </div>
+                              <div>
+                                <small>Officer approved</small>
+                                <b className="tabular">
+                                  {typeof c.approved_amount_inr === "number" ? formatInr(c.approved_amount_inr) : "Pending"}
+                                </b>
+                              </div>
+                            </div>
+
+                            {evalData.breakdown.length > 0 && (
+                              <div className="dep-table">
+                                <div className="dep-row head six-col">
+                                  <span>Repair item</span>
+                                  <span>Part type</span>
+                                  <span>Cost</span>
+                                  <span>Dep %</span>
+                                  <span>Deduction</span>
+                                  <span>Eligible</span>
+                                </div>
+                                {evalData.breakdown.map((b, idx) => (
+                                  <div className="dep-row six-col" key={`${b.item}-${idx}`}>
+                                    <span>{b.item}</span>
+                                    <span>{title(b.part_type)}</span>
+                                    <span className="tabular">{formatInr(b.gross_inr)}</span>
+                                    <span className="tabular">{Math.round(b.depreciation_rate * 100)}%</span>
+                                    <span className="tabular">−{formatInr(b.depreciation_inr)}</span>
+                                    <b className="tabular">{formatInr(b.net_inr)}</b>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </section>
+                        )}
+
+                        {sla && (
+                          <section className="detail-card" aria-label="SLA and operational alerts">
+                            <div className="card-title">
+                              <h2>SLA &amp; operational alerts</h2>
+                              <button
+                                type="button"
+                                className="ops-mini-btn"
+                                disabled={slaBusy}
+                                onClick={handleRunSla}
+                              >
+                                {slaBusy ? "Running SLA…" : "Evaluate SLAs now"}
+                              </button>
+                            </div>
+                            <div className="triage-kpis">
+                              <div>
+                                <small>Time in status</small>
+                                <b className="tabular">{sla.hours_in_status}h</b>
+                              </div>
+                              <div>
+                                <small>Reminders sent</small>
+                                <b className="tabular">{sla.reminders_sent} / 3</b>
+                              </div>
+                              <div>
+                                <small>Reminder / close eligibility</small>
+                                <b>
+                                  {sla.auto_close_eligible
+                                    ? "Auto-close due (15d)"
+                                    : sla.next_reminder_eligible
+                                      ? "Reminder due (72h)"
+                                      : c.status === "DOCS_PENDING"
+                                        ? "Waiting window"
+                                        : "N/A"}
+                                </b>
+                              </div>
+                              <div>
+                                <small>Review breach (&gt;48h)</small>
+                                <b className={sla.review_breached ? "is-breach-text" : ""}>
+                                  {sla.review_breached ? "BREACHED" : "Within SLA"}
+                                </b>
+                              </div>
+                            </div>
+                            {detail.notifications && detail.notifications.length > 0 && (
+                              <div className="sla-outbox-preview">
+                                <small className="filter-field-label">Claim notification log ({detail.notifications.length})</small>
+                                <ul className="sla-outbox-list">
+                                  {detail.notifications.slice(0, 6).map((n) => (
+                                    <li key={n.id}>
+                                      <span className="triage-rule-pill">{n.template}</span>
+                                      <span>{n.recipient}</span>
+                                      <small>{n.payload?.detail ?? "Sent"}</small>
+                                      <time>{n.created_at}</time>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </section>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {/* OVERVIEW TAB */}
                   {reviewTab === "Overview" && (
                     <>
@@ -1168,11 +1571,17 @@ export default function App() {
                           <div className="card-title">
                             <div className="triage-title-group">
                               <h2>Automated triage &amp; payout</h2>
-                              <span className="triage-rule-pill">{detail.triage.rule}</span>
+                              <span className="triage-rule-pill">{detail.triage.rule ?? detail.live_payout?.rule ?? "Preview"}</span>
                             </div>
-                            <span>Persisted rule output · Officer decides</span>
+                            <button
+                              type="button"
+                              className="ops-mini-btn"
+                              onClick={() => setReviewTab("Automation")}
+                            >
+                              Open trace
+                            </button>
                           </div>
-                          <p className="triage-reason-line">{detail.triage.reason}</p>
+                          <p className="triage-reason-line">{detail.triage.reason ?? detail.live_payout?.reason ?? "Click Open trace to inspect R1–R8 rule evaluation."}</p>
                           <div className="triage-kpis">
                             <div>
                               <small>Estimated payable</small>
@@ -1378,6 +1787,7 @@ export default function App() {
                       documents={detail.documents}
                       requiredDocuments={detail.required_documents}
                       missingDocuments={detail.missing_documents}
+                      damagedAreas={parseDamagedAreas(c)}
                       saving={saving}
                       externalRequestTrigger={evidenceRequestTrigger}
                       onInspectPhoto={(idx) => setPhotoModalIndex(idx)}
@@ -1853,17 +2263,35 @@ export default function App() {
                       </section>
                     </div>
                   )}
+
+                  {reviewTab === "Copilot" && (
+                    <div className="review-section">
+                      <CopilotPanel
+                        claimId={selected}
+                        onDecided={() => setDetailTick((t) => t + 1)}
+                      />
+                    </div>
+                  )}
                 </div>
 
-                {/* Right Review Actions Card */}
+                  {/* Right Review Actions Card */}
                 <aside className="review-actions-card" aria-label="Review actions">
                   <div className="review-actions-head">
                     <div>
-                      <h2>Review actions</h2>
+                      <h2>Officer decisions</h2>
                       <span>
-                        {missingDocs.length > 0 ? "Required attention" : "Checklist complete"}
+                        {missingDocs.length > 0 ? "Evidence incomplete" : "Ready for assessment"}
                       </span>
                     </div>
+                    {(detail.triage?.rule || detail.live_payout?.rule) && (
+                      <button
+                        type="button"
+                        className="action-rule-chip"
+                        onClick={() => setReviewTab("Automation")}
+                      >
+                        {detail.triage?.rule ?? detail.live_payout?.rule}
+                      </button>
+                    )}
                   </div>
 
                   {missingDocs.length > 0 ? (
@@ -1889,7 +2317,7 @@ export default function App() {
                   <div className="review-action-buttons">
                     <button
                       type="button"
-                      className="action-btn-primary"
+                      className={missingDocs.length > 0 ? "action-btn-primary" : "action-btn-outline"}
                       disabled={saving}
                       onClick={triggerRequestEvidence}
                     >
@@ -1897,24 +2325,57 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      className="action-btn-outline"
-                      disabled={saving || c.status === "MANUAL_REVIEW"}
+                      className={missingDocs.length === 0 ? "action-btn-primary" : "action-btn-outline"}
+                      disabled={saving || c.status === "APPROVED" || c.status === "SETTLED"}
                       onClick={() =>
-                        void performStatusMutation({
-                          status: "MANUAL_REVIEW",
-                          note: "Moved to manual inspection by claims officer",
+                        setPendingConfirm({
+                          title: `Approve claim ${c.claim_id}`,
+                          body: `Approve ${c.claim_id} (${c.holder_first_name} · ${c.vehicle_reg_no})? This updates status to Approved and records your decision in the audit trail.`,
+                          onConfirm: () =>
+                            performStatusMutation({
+                              status: "APPROVED",
+                              note: "Claim verified and approved by claims officer",
+                            }),
                         })
                       }
                     >
-                      Manual review
+                      Approve claim
                     </button>
+                    <div className="review-action-pair">
+                      <button
+                        type="button"
+                        className="action-btn-outline"
+                        disabled={saving || c.status === "MANUAL_REVIEW"}
+                        onClick={() =>
+                          void performStatusMutation({
+                            status: "MANUAL_REVIEW",
+                            note: "Moved to manual inspection by claims officer",
+                          })
+                        }
+                      >
+                        Manual review
+                      </button>
+                      <button
+                        type="button"
+                        className="action-btn-outline"
+                        disabled={saving || c.status === "SENIOR_REVIEW"}
+                        onClick={handleEscalateSenior}
+                      >
+                        Escalate senior
+                      </button>
+                    </div>
                     <button
                       type="button"
-                      className="action-btn-outline"
-                      disabled={saving || c.status === "SENIOR_REVIEW"}
-                      onClick={handleEscalateSenior}
+                      className="action-btn-reject"
+                      disabled={saving || c.status === "REJECTED"}
+                      onClick={() => {
+                        setNextStatus("REJECTED");
+                        setStatusReason("");
+                        setStatusCustomerMsg("");
+                        setUpdateModalOpen(true);
+                      }}
                     >
-                      Escalate to senior
+                      Reject claim…
                     </button>
                   </div>
 
@@ -1980,14 +2441,14 @@ export default function App() {
 
                 <button
                   type="button"
-                  className="ops-primary footer-update-btn"
+                  className="ops-nav-btn is-subtle"
                   disabled={saving}
                   onClick={() => {
                     setNextStatus(c.status);
                     setUpdateModalOpen(true);
                   }}
                 >
-                  Update claim
+                  Change status…
                 </button>
               </footer>
             </>

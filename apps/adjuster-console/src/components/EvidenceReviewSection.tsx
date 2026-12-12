@@ -76,6 +76,7 @@ export interface EvidenceReviewSectionProps {
   documents: ClaimDocument[];
   requiredDocuments: DocType[];
   missingDocuments: DocType[];
+  damagedAreas?: string[];
   saving: boolean;
   externalRequestTrigger?: { nonce: number; docs?: DocType[] } | null;
   onInspectPhoto: (index: number) => void;
@@ -103,6 +104,7 @@ export function EvidenceReviewSection({
   documents,
   requiredDocuments,
   missingDocuments,
+  damagedAreas = [],
   saving,
   externalRequestTrigger,
   onInspectPhoto,
@@ -522,13 +524,38 @@ export function EvidenceReviewSection({
           )}
         </div>
 
+        {damagedAreas.length > 0 && (
+          <div className="ev-reported-areas" role="region" aria-label="Customer-reported damaged panels">
+            <div className="ev-reported-head">
+              <strong>Customer-reported damaged panels ({damagedAreas.length})</strong>
+              <small>Self-reported via inspection diagram — verify against uploaded photographs</small>
+            </div>
+            <div className="ev-reported-pills">
+              {damagedAreas.map((area) => (
+                <span key={area} className="ev-reported-pill">
+                  {area}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
         {photos.length === 0 ? (
           <div className="ev-empty-drop">
             <div className="ev-empty-icon-ring" aria-hidden="true">
               <GalleryIcon className="icon-md" />
             </div>
             <strong>No photographs uploaded</strong>
-            <span>Request damage evidence from customer</span>
+            <span>Customer has not uploaded damage photos for this claim yet.</span>
+            <button
+              type="button"
+              className="ev-soft-purple-btn"
+              disabled={saving}
+              onClick={() => addToRequestWorkflow("PHOTOS", "No damage photographs uploaded yet")}
+            >
+              <CameraIcon className="icon-xs" />
+              <span>Request photographs</span>
+            </button>
           </div>
         ) : (
           <div className="ev-photo-review-grid">
@@ -633,20 +660,6 @@ export function EvidenceReviewSection({
             })}
           </div>
         )}
-
-        {photos.length === 0 && (
-          <div className="ev-photo-empty-cta">
-            <button
-              type="button"
-              className="ev-soft-purple-btn"
-              disabled={saving}
-              onClick={() => addToRequestWorkflow("PHOTOS", "No damage photographs uploaded yet")}
-            >
-              <CameraIcon className="icon-xs" />
-              <span>Request photographs</span>
-            </button>
-          </div>
-        )}
       </section>
 
       {/* Document Request Composer (opens when Request photographs / Request evidence is clicked) */}
@@ -686,7 +699,10 @@ export function EvidenceReviewSection({
 
           <div className="ev-composer-split">
             <label className="ev-split-box is-customer">
-              <span className="ev-split-badge is-customer">Customer-visible request</span>
+              <span className="ev-split-label">
+                <i className="ev-label-dot is-customer" aria-hidden="true" />
+                Customer-visible message
+              </span>
               <textarea
                 rows={3}
                 value={customerRequestMsg}
@@ -697,7 +713,10 @@ export function EvidenceReviewSection({
             </label>
 
             <label className="ev-split-box is-internal">
-              <span className="ev-split-badge is-internal">Internal review remark (Private)</span>
+              <span className="ev-split-label">
+                <i className="ev-label-dot is-internal" aria-hidden="true" />
+                Internal review remark (Private)
+              </span>
               <textarea
                 rows={3}
                 value={internalRequestRemark}

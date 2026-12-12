@@ -5,9 +5,16 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { createApp } from "../dist/server.js";
+import { createApp, startSlaScheduler } from "../dist/server.js";
 import { migrate } from "../dist/db.js";
 import { seedIfEmpty } from "../dist/seed.js";
+import {
+  computeFullMonths,
+  getMetalDepreciationRate,
+  getPartDepreciationRate,
+  evaluateClaimTriage,
+  runSlaJob,
+} from "../dist/triage.js";
 
 const PNG_1X1 = Buffer.from(
   "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8ffff3f0005fe02fea7d66b6b0000000049454e44ae426082",
@@ -802,6 +809,448 @@ describe("Claimora Level 1 API", () => {
     assert.ok(Array.isArray(sla.json.actions));
     assert.ok(sla.json.actions.some((a) => a.action === "REMINDER_SENT"));
     assert.ok(sla.json.actions.some((a) => a.action === "SLA_BREACH"));
+
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  });
+
+  it("verifies Level 2 boundary conditions: depreciation, age, zero-dep, exclusions, flags, R1-R8 precedence, and SLA thresholds", async () => {
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+
+    // 1. Completed-month age calculation boundary
+    assert.equal(computeFullMonths("2024-08-10", "2025-02-09"), 5);
+    assert.equal(computeFullMonths("2024-08-10", "2025-02-10"), 6);
+
+    // 2. Every metal depreciation bucket boundary & fixed part depreciation rates
+    assert.equal(getMetalDepreciationRate(0), 0);
+    assert.equal(getMetalDepreciationRate(6), 0);
+    assert.equal(getMetalDepreciationRate(7), 0.05);
+    assert.equal(getMetalDepreciationRate(12), 0.05);
+    assert.equal(getMetalDepreciationRate(13), 0.1);
+    assert.equal(getMetalDepreciationRate(24), 0.1);
+    assert.equal(getMetalDepreciationRate(25), 0.15);
+    assert.equal(getMetalDepreciationRate(36), 0.15);
+    assert.equal(getMetalDepreciationRate(37), 0.25);
+    assert.equal(getMetalDepreciationRate(48), 0.25);
+    assert.equal(getMetalDepreciationRate(49), 0.35);
+    assert.equal(getMetalDepreciationRate(60), 0.35);
+    assert.equal(getMetalDepreciationRate(61), 0.4);
+
+    assert.equal(getPartDepreciationRate("plastic", 0.25), 0.5);
+    assert.equal(getPartDepreciationRate("rubber", 0.25), 0.5);
+    assert.equal(getPartDepreciationRate("fibreglass", 0.25), 0.3);
+    assert.equal(getPartDepreciationRate("paint", 0.25), 0.25);
+    assert.equal(getPartDepreciationRate("glass", 0.25), 0);
+    assert.equal(getPartDepreciationRate("labour", 0.25), 0);
+    assert.equal(getPartDepreciationRate("metal", 0.25), 0.25);
+
+    const basePolicy = {
+      policy_no: "MP-1003",
+      vehicle_first_reg_date: "2023-05-01",
+      idv_inr: 100_000,
+      start_date: "2026-05-01",
+      end_date: "2027-04-30",
+      zero_dep_addon: 0,
+      ncb_percent: 20,
+      base_od_premium_inr: 10_000, // ncb_at_stake = 2000
+    };
+    const baseInput = {
+      claim_id: "CL-BOUNDARY-1",
+      policy: basePolicy,
+      garage_network: true,
+      garage_name: "Network Garage",
+      claim_type: "accident",
+      incident_date: "2026-06-01",
+      reported_at: "2026-06-02T10:00:00",
+      driver_had_valid_licence: true,
+      alcohol_involved: false,
+      commercial_use: false,
+      cause: "collision",
+      documents_submitted: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
+      estimate: [{ item: "Panel", part_type: "glass", amount_inr: 6000 }],
+    };
+
+    // 3. Inclusive policy validity dates
+    const onStart = evaluateClaimTriage(db, { ...baseInput, incident_date: "2026-05-01", reported_at: "2026-05-02T10:00:00" });
+    assert.notEqual(onStart.triage_rule, "R1");
+    assert.ok(onStart.flags.includes("EARLY_CLAIM"));
+    const onEnd = evaluateClaimTriage(db, { ...baseInput, incident_date: "2027-04-30", reported_at: "2027-04-30T10:00:00" });
+    assert.notEqual(onEnd.triage_rule, "R1");
+    const beforeStart = evaluateClaimTriage(db, { ...baseInput, incident_date: "2026-04-30", reported_at: "2026-05-02T10:00:00" });
+    assert.equal(beforeStart.triage_rule, "R1");
+    assert.equal(beforeStart.estimated_payable_inr, 0);
+    const afterEnd = evaluateClaimTriage(db, { ...baseInput, incident_date: "2027-05-01", reported_at: "2027-05-02T10:00:00" });
+    assert.equal(afterEnd.triage_rule, "R1");
+
+    // 4. All 5 exclusion types -> R2 EXCLUSION payout 0
+    for (const excl of [
+      { driver_had_valid_licence: false },
+      { alcohol_involved: true },
+      { commercial_use: true },
+      { cause: "mechanical_breakdown" },
+      { cause: "electrical_breakdown" },
+      { cause: "wear_and_tear" },
+    ]) {
+      const exEval = evaluateClaimTriage(db, { ...baseInput, ...excl });
+      assert.equal(exEval.triage_rule, "R2");
+      assert.equal(exEval.status, "REJECT_RECOMMENDED");
+      assert.ok(exEval.flags.includes("EXCLUSION"));
+      assert.equal(exEval.estimated_payable_inr, 0);
+    }
+
+    // 5. Deductible clamp & IDV cap & Theft payout
+    const smallLoss = evaluateClaimTriage(db, { ...baseInput, estimate: [{ item: "Glass", part_type: "glass", amount_inr: 900 }] });
+    assert.equal(smallLoss.estimated_payable_inr, 0);
+    const cappedLoss = evaluateClaimTriage(db, {
+      ...baseInput,
+      documents_submitted: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
+      estimate: [{ item: "Glass", part_type: "glass", amount_inr: 150_000 }],
+    });
+    assert.equal(cappedLoss.estimated_payable_inr, 100_000);
+    assert.ok(cappedLoss.flags.includes("TOTAL_LOSS_CANDIDATE"));
+    assert.ok(!cappedLoss.flags.includes("HIGH_VALUE")); // strictly > 100,000 required
+
+    const theftEval = evaluateClaimTriage(db, {
+      ...baseInput,
+      claim_type: "theft",
+      documents_submitted: ["RC", "DRIVING_LICENCE", "FIR", "BOTH_KEYS"],
+      estimate: [],
+    });
+    assert.equal(theftEval.estimated_payable_inr, 99_000);
+    assert.equal(theftEval.triage_rule, "R4");
+
+    // 6. Flag exact day thresholds: early (14 vs 15), late (7 vs 8), >75% IDV (75000 vs 75001), >100k, <=25k, NCB equality/0
+    assert.ok(evaluateClaimTriage(db, { ...baseInput, incident_date: "2026-05-15", reported_at: "2026-05-16T10:00:00" }).flags.includes("EARLY_CLAIM"));
+    assert.ok(!evaluateClaimTriage(db, { ...baseInput, incident_date: "2026-05-16", reported_at: "2026-05-17T10:00:00" }).flags.includes("EARLY_CLAIM"));
+    assert.ok(!evaluateClaimTriage(db, { ...baseInput, incident_date: "2026-06-01", reported_at: "2026-06-08T23:59:00" }).flags.includes("LATE_INTIMATION"));
+    assert.ok(evaluateClaimTriage(db, { ...baseInput, incident_date: "2026-06-01", reported_at: "2026-06-09T00:00:00" }).flags.includes("LATE_INTIMATION"));
+
+    assert.ok(!evaluateClaimTriage(db, { ...baseInput, estimate: [{ item: "Glass", part_type: "glass", amount_inr: 75_000 }] }).flags.includes("TOTAL_LOSS_CANDIDATE"));
+    assert.ok(evaluateClaimTriage(db, { ...baseInput, estimate: [{ item: "Glass", part_type: "glass", amount_inr: 75_001 }] }).flags.includes("TOTAL_LOSS_CANDIDATE"));
+
+    const ncbEqual = evaluateClaimTriage(db, { ...baseInput, estimate: [{ item: "Glass", part_type: "glass", amount_inr: 3000 }] }); // payable = 2000 == ncb
+    assert.equal(ncbEqual.triage_rule, "R7");
+    const ncbBelow = evaluateClaimTriage(db, { ...baseInput, estimate: [{ item: "Glass", part_type: "glass", amount_inr: 2999 }] }); // payable = 1999 < 2000
+    assert.equal(ncbBelow.triage_rule, "R6");
+    const ncbZero = evaluateClaimTriage(db, {
+      ...baseInput,
+      policy: { ...basePolicy, ncb_percent: 0 },
+      estimate: [{ item: "Glass", part_type: "glass", amount_inr: 1500 }],
+    });
+    assert.equal(ncbZero.triage_rule, "R7");
+
+    const fastTrackBoundary = evaluateClaimTriage(db, { ...baseInput, estimate: [{ item: "Glass", part_type: "glass", amount_inr: 26_000 }] }); // net 25,000
+    assert.equal(fastTrackBoundary.triage_rule, "R7");
+    assert.equal(fastTrackBoundary.status, "FAST_TRACK_APPROVED");
+    const overFastTrack = evaluateClaimTriage(db, { ...baseInput, estimate: [{ item: "Glass", part_type: "glass", amount_inr: 26_001 }] }); // net 25,001
+    assert.equal(overFastTrack.triage_rule, "R8");
+    assert.equal(overFastTrack.status, "MANUAL_REVIEW");
+
+    // 7. Rule precedence R1 > R2 > R3 > R4 & full R1-R8 decision_trace structure
+    const r3OverR4 = evaluateClaimTriage(db, {
+      ...baseInput,
+      claim_type: "theft",
+      documents_submitted: ["RC"], // missing DRIVING_LICENCE, FIR, BOTH_KEYS
+    });
+    assert.equal(r3OverR4.triage_rule, "R3");
+    assert.equal(r3OverR4.decision_trace.find((t) => t.rule === "R3")?.matched, true);
+    assert.equal(r3OverR4.decision_trace.find((t) => t.rule === "R4")?.reached, false);
+
+    // 8. Zero-dep 0/1/2/3 prior approvals + Duplicate detection 3 vs 4 days (and REJECTED/AUTO_CLOSED excluded)
+    db.exec("BEGIN;");
+    const insPrior = db.prepare(`INSERT INTO claims (claim_id, policy_no, garage_id, claim_type, incident_date, reported_at, description, driver_had_valid_licence, alcohol_involved, commercial_use, cause, status, status_updated_at, reminders_sent, created_at) VALUES (?, 'MP-1003', 'G-01', 'glass', ?, '2026-07-01T10:00:00', 'prior claim', 1, 0, 0, 'collision', ?, '2026-07-01T10:00:00', 0, '2026-07-01T10:00:00')`);
+    insPrior.run("CL-ZDEP-1", "2026-07-01", "FAST_TRACK_APPROVED");
+    insPrior.run("CL-ZDEP-2", "2026-07-10", "SETTLED");
+    insPrior.run("CL-ZDEP-REJ", "2026-08-05", "REJECTED");
+    db.exec("COMMIT;");
+
+    const mp1003 = {
+      policy_no: "MP-1003",
+      vehicle_first_reg_date: "2022-01-01",
+      idv_inr: 1_150_000,
+      start_date: "2026-05-20",
+      end_date: "2027-05-19",
+      zero_dep_addon: 1,
+      ncb_percent: 0,
+      base_od_premium_inr: 22_000,
+    };
+    const zeroDepExhausted = evaluateClaimTriage(db, {
+      ...baseInput,
+      claim_id: "CL-ZDEP-NEW",
+      policy: mp1003,
+      incident_date: "2026-09-01",
+      reported_at: "2026-09-02T10:00:00",
+      estimate: [{ item: "Bumper", part_type: "plastic", amount_inr: 10_000 }],
+    });
+    assert.equal(zeroDepExhausted.zero_dep_applied, false);
+    assert.equal(zeroDepExhausted.prior_approved_claims, 2);
+    assert.ok(zeroDepExhausted.flags.includes("ZERO_DEP_EXHAUSTED"));
+    assert.equal(zeroDepExhausted.estimated_payable_inr, 4000); // 50% plastic dep - 1000 ded
+
+    // Duplicate 3 days vs 4 days; REJECTED claim ignored
+    const dupAt3 = evaluateClaimTriage(db, {
+      ...baseInput,
+      claim_id: "CL-DUP-TEST",
+      policy: mp1003,
+      incident_date: "2026-07-13", // 3 days after 2026-07-10 SETTLED
+      reported_at: "2026-07-14T10:00:00",
+    });
+    assert.ok(dupAt3.flags.includes("DUPLICATE_SUSPECTED"));
+    const dupAt4 = evaluateClaimTriage(db, {
+      ...baseInput,
+      claim_id: "CL-DUP-TEST2",
+      policy: mp1003,
+      incident_date: "2026-07-14", // 4 days after
+      reported_at: "2026-07-15T10:00:00",
+    });
+    assert.ok(!dupAt4.flags.includes("DUPLICATE_SUSPECTED"));
+    const ignoredRejectedDup = evaluateClaimTriage(db, {
+      ...baseInput,
+      claim_id: "CL-DUP-TEST3",
+      policy: mp1003,
+      incident_date: "2026-08-05", // exact date of CL-ZDEP-REJ
+      reported_at: "2026-08-06T10:00:00",
+    });
+    assert.ok(!ignoredRejectedDup.flags.includes("DUPLICATE_SUSPECTED"));
+
+    // 9. Exact SLA thresholds: 71h vs 72h reminder, 15d auto-close after 3 reminders, 48h vs 49h breach + repeat idempotency
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const docsClaim = await req("/claims", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        policy_no: "MP-1003",
+        claim_type: "glass",
+        incident_date: "2026-10-01",
+        reported_at: "2026-10-01T10:00:00",
+        description: "Windshield crack missing photos and estimate",
+        declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
+        documents_submitted: ["RC"],
+      }),
+    });
+    assert.equal(docsClaim.status, 201);
+    const docsId = docsClaim.json.claim_id;
+
+    // 71 hours -> no reminder for docsId
+    const s71 = runSlaJob(db, "2026-12-12T10:00:00"); // claim just filed at istNow(), let's pin status_updated_at deterministically
+    assert.ok(Array.isArray(s71.actions));
+    db.prepare("UPDATE claims SET status_updated_at='2026-10-01T10:00:00', reminders_sent=0, last_reminder_at=NULL WHERE claim_id=?").run(docsId);
+    const before72 = runSlaJob(db, "2026-10-04T09:59:59");
+    assert.equal(before72.actions.some((a) => a.claim_id === docsId), false);
+    const at72 = runSlaJob(db, "2026-10-04T10:00:00");
+    assert.equal(at72.actions.some((a) => a.claim_id === docsId && a.action === "REMINDER_SENT"), true);
+
+    // 3 reminders sent + 14d23h -> not auto closed; 15d -> AUTO_CLOSED
+    db.prepare("UPDATE claims SET status='DOCS_PENDING', reminders_sent=3, last_reminder_at='2026-10-10T10:00:00' WHERE claim_id=?").run(docsId);
+    const before15d = runSlaJob(db, "2026-10-16T09:59:59");
+    assert.equal(before15d.actions.some((a) => a.claim_id === docsId && a.action === "AUTO_CLOSED"), false);
+    const at15d = runSlaJob(db, "2026-10-16T10:00:00");
+    assert.equal(at15d.actions.some((a) => a.claim_id === docsId && a.action === "AUTO_CLOSED"), true);
+
+    // 48h vs 49h breach + repeated run idempotency
+    const manualClaim = await req("/claims", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        policy_no: "MP-1003",
+        claim_type: "glass",
+        incident_date: "2026-11-10",
+        reported_at: "2026-11-10T10:00:00",
+        garage_id: "G-01",
+        description: "Glass claim above fast track limit for manual review",
+        declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
+        documents_submitted: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
+        estimate: [{ item: "Front glass", part_type: "glass", amount_inr: 30_000 }],
+      }),
+    });
+    const manId = manualClaim.json.claim_id;
+    db.prepare("UPDATE claims SET status_updated_at='2026-11-10T10:00:00' WHERE claim_id=?").run(manId);
+    const at48 = runSlaJob(db, "2026-11-12T10:00:00");
+    assert.equal(at48.actions.some((a) => a.claim_id === manId && a.action === "SLA_BREACH"), false);
+    const after48 = runSlaJob(db, "2026-11-12T10:01:00");
+    assert.equal(after48.actions.some((a) => a.claim_id === manId && a.action === "SLA_BREACH"), true);
+    const repeatBreach = runSlaJob(db, "2026-11-12T12:00:00");
+    assert.equal(repeatBreach.actions.some((a) => a.claim_id === manId && a.action === "SLA_BREACH"), false);
+
+    // 10. Officer detail persists decision_trace & flag_details; seeded claim never fabricates decision_trace
+    const newOfficerDet = await req(`/claims/${manId}`);
+    assert.equal(newOfficerDet.json.triage.has_intake_trace, true);
+    assert.equal(Array.isArray(newOfficerDet.json.triage.decision_trace), true);
+    assert.equal(newOfficerDet.json.triage.decision_trace.length, 8);
+    const seedOfficerDet = await req("/claims/CL-0101");
+    assert.equal(seedOfficerDet.json.triage.is_seeded_historical, true);
+    assert.equal(seedOfficerDet.json.triage.decision_trace, null);
+
+    // 11. Uploading all missing docs on DOCS_PENDING requeues cleanly to MANUAL_REVIEW without auto-approval
+    const pend = await req("/claims", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        policy_no: "MP-1003",
+        claim_type: "glass",
+        incident_date: "2026-12-01",
+        reported_at: "2026-12-01T10:00:00",
+        garage_id: "G-01",
+        description: "Glass missing photos initially",
+        declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
+        documents_submitted: ["RC", "REPAIR_ESTIMATE"],
+        estimate: [{ item: "Rear glass", part_type: "glass", amount_inr: 6000 }],
+      }),
+    });
+    assert.equal(pend.json.status, "DOCS_PENDING");
+    const addPhoto = await req(`/claims/${pend.json.claim_id}/photos?policy_no=MP-1003&reg_no=TS09EF2468`, {
+      method: "POST",
+      headers: { "Content-Type": "image/png" },
+      body: PNG_1X1,
+    });
+    assert.equal(addPhoto.status, 201);
+    const afterUpload = await req(`/claims/${pend.json.claim_id}`);
+    assert.equal(afterUpload.json.claim.status, "MANUAL_REVIEW");
+
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  });
+
+  it("QA audit: sequential zero-dep exhaustion & duplicates without reset, concurrent claims consistency, max-3 SLA reminders, and scheduled SLA runner", async () => {
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+
+    // A. Sequential submissions on Zero-Dep policy MP-1001 without resetting DB
+    // Note: MP-1001 starts at 0 approved claims in seed data (CL-0112 is DOCS_PENDING). NCB = 2800.
+    const seqPayloads = [
+      { inc: "2026-09-01", desc: "Sequential Zero-Dep claim 1" }, // prior = 0 -> Zero-Dep (9000)
+      { inc: "2026-09-10", desc: "Sequential Zero-Dep claim 2" }, // prior = 1 -> Zero-Dep (9000)
+      { inc: "2026-09-20", desc: "Sequential Zero-Dep claim 3" }, // prior = 2 -> Exhausted! (50% plastic = 5000 - 1000 = 4000)
+      { inc: "2026-09-22", desc: "Sequential Duplicate within 3 days" }, // within 2d of 2026-09-20 -> DUPLICATE_SUSPECTED + ZERO_DEP_EXHAUSTED -> R5 MANUAL_REVIEW
+    ];
+    const seqResults = [];
+    for (const p of seqPayloads) {
+      const r = await req("/claims", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          policy_no: "MP-1001",
+          claim_type: "accident",
+          incident_date: p.inc,
+          reported_at: `${p.inc}T10:00:00`,
+          garage_id: "G-01",
+          description: p.desc,
+          declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
+          documents_submitted: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
+          estimate: [{ item: "Rear bumper", part_type: "plastic", amount_inr: 10_000 }],
+        }),
+      });
+      assert.equal(r.status, 201);
+      seqResults.push(r.json);
+    }
+    assert.equal(seqResults[0].estimated_payable_inr, 9000);
+    assert.equal(seqResults[0].status, "FAST_TRACK_APPROVED");
+    assert.ok(!seqResults[0].flags.includes("ZERO_DEP_EXHAUSTED"));
+
+    assert.equal(seqResults[1].estimated_payable_inr, 9000);
+    assert.equal(seqResults[1].status, "FAST_TRACK_APPROVED");
+    assert.ok(!seqResults[1].flags.includes("ZERO_DEP_EXHAUSTED"));
+
+    assert.equal(seqResults[2].estimated_payable_inr, 4000);
+    assert.equal(seqResults[2].status, "FAST_TRACK_APPROVED");
+    assert.ok(seqResults[2].flags.includes("ZERO_DEP_EXHAUSTED"));
+
+    assert.equal(seqResults[3].estimated_payable_inr, 4000);
+    assert.equal(seqResults[3].status, "MANUAL_REVIEW");
+    assert.ok(seqResults[3].flags.includes("DUPLICATE_SUSPECTED"));
+    assert.ok(seqResults[3].flags.includes("ZERO_DEP_EXHAUSTED"));
+
+    // B. Concurrent claims consistency: reset DB, approve 1 claim on MP-1001 (1 slot left), then fire 3 parallel requests
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const seedOne = await req("/claims", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        policy_no: "MP-1001",
+        claim_type: "accident",
+        incident_date: "2026-09-01",
+        reported_at: "2026-09-01T10:00:00",
+        garage_id: "G-01",
+        description: "First approved slot consumed",
+        declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
+        documents_submitted: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
+        estimate: [{ item: "Rear bumper", part_type: "plastic", amount_inr: 10_000 }],
+      }),
+    });
+    assert.equal(seedOne.json.estimated_payable_inr, 9000);
+
+    const concurrentReqs = [
+      { inc: "2026-10-01", desc: "Concurrent A" },
+      { inc: "2026-10-10", desc: "Concurrent B" },
+      { inc: "2026-10-20", desc: "Concurrent C" },
+    ].map((c) =>
+      req("/claims", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          policy_no: "MP-1001",
+          claim_type: "accident",
+          incident_date: c.inc,
+          reported_at: `${c.inc}T10:00:00`,
+          garage_id: "G-01",
+          description: c.desc,
+          declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
+          documents_submitted: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
+          estimate: [{ item: "Rear bumper", part_type: "plastic", amount_inr: 10_000 }],
+        }),
+      }),
+    );
+    const concurrentRes = await Promise.all(concurrentReqs);
+    assert.ok(concurrentRes.every((r) => r.status === 201));
+    const uniqueIds = new Set(concurrentRes.map((r) => r.json.claim_id));
+    assert.equal(uniqueIds.size, 3);
+    const payouts = concurrentRes.map((r) => r.json.estimated_payable_inr).sort((a, b) => a - b);
+    assert.deepEqual(payouts, [4000, 4000, 9000]); // Exactly 1 Zero-Dep winner, 2 standard dep
+
+    // C. SLA max-3 reminders strictly enforced before day-15 auto-close
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const docsOnly = await req("/claims", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        policy_no: "MP-1003",
+        claim_type: "glass",
+        incident_date: "2026-09-01",
+        reported_at: "2026-09-01T10:00:00",
+        description: "Max 3 reminder lifecycle test",
+        declarations: { driver_had_valid_licence: true, alcohol_involved: false, commercial_use: false, cause: "collision" },
+        documents_submitted: ["RC"],
+      }),
+    });
+    const cid = docsOnly.json.claim_id;
+    db.prepare("UPDATE claims SET status_updated_at='2026-09-01T10:00:00', reminders_sent=0, last_reminder_at=NULL WHERE claim_id=?").run(cid);
+
+    const r1Run = runSlaJob(db, "2026-09-04T10:00:00"); // +72h -> reminder 1
+    const r2Run = runSlaJob(db, "2026-09-07T10:00:00"); // +72h -> reminder 2
+    const r3Run = runSlaJob(db, "2026-09-10T10:00:00"); // +72h -> reminder 3
+    const r4Run = runSlaJob(db, "2026-09-13T10:00:00"); // +72h (day 12 < 15): max 3 hit, NO 4th reminder & NO auto-close
+    const rCloseRun = runSlaJob(db, "2026-09-16T10:00:00"); // day 15 + 3 reminders -> AUTO_CLOSED
+
+    assert.equal(r1Run.actions.filter((a) => a.claim_id === cid && a.action === "REMINDER_SENT").length, 1);
+    assert.equal(r2Run.actions.filter((a) => a.claim_id === cid && a.action === "REMINDER_SENT").length, 1);
+    assert.equal(r3Run.actions.filter((a) => a.claim_id === cid && a.action === "REMINDER_SENT").length, 1);
+    assert.equal(r4Run.actions.filter((a) => a.claim_id === cid).length, 0);
+    assert.equal(rCloseRun.actions.filter((a) => a.claim_id === cid && a.action === "AUTO_CLOSED").length, 1);
+
+    const outboxTemplates = db
+      .prepare("SELECT template FROM notification_outbox WHERE claim_id=? ORDER BY id")
+      .all(cid)
+      .map((x) => x.template);
+    assert.deepEqual(outboxTemplates, ["ACK", "DOCS_MISSING", "REMINDER", "REMINDER", "REMINDER", "AUTO_CLOSED"]);
+
+    // D. Actual scheduled SLA background execution (without manual /api/admin/run-sla trigger)
+    await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    db.prepare("UPDATE claims SET status_updated_at='2020-01-01T00:00:00', reminders_sent=0, last_reminder_at=NULL WHERE claim_id='CL-0112'").run();
+    const timer = startSlaScheduler(db, 60);
+    assert.ok(timer !== null);
+    await new Promise((r) => setTimeout(r, 220));
+    clearInterval(timer);
+
+    const cl112 = db.prepare("SELECT reminders_sent, last_reminder_at FROM claims WHERE claim_id='CL-0112'").get();
+    assert.equal(cl112.reminders_sent, 1);
+    assert.ok(typeof cl112.last_reminder_at === "string" && cl112.last_reminder_at.length >= 19);
 
     await req("/admin/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   });

@@ -1,4 +1,4 @@
-export type PartType = "metal" | "plastic" | "glass" | "rubber" | "labour";
+export type PartType = "metal" | "plastic" | "rubber" | "fibreglass" | "glass" | "paint" | "labour" | "total";
 export type DocType =
   | "RC"
   | "DRIVING_LICENCE"
@@ -43,6 +43,13 @@ export interface QueueClaim {
   photo_count: number;
   document_count: number;
   age_days: number;
+  estimated_payable_inr?: number | null;
+  flags?: string[];
+  hours_in_status?: number;
+  sla_breached?: boolean;
+  review_breached?: boolean;
+  next_reminder_eligible?: boolean;
+  auto_close_eligible?: boolean;
 }
 
 export interface ClaimsQueueResponse {
@@ -96,14 +103,49 @@ export interface DepreciationLine {
   net_inr: number;
 }
 
-export interface TriageSummary {
+export interface FlagDetail {
+  flag: string;
+  label: string;
+  explanation: string;
+  evidence: Record<string, unknown>;
+}
+
+export interface DecisionTraceEntry {
   rule: string;
-  reason: string;
+  name: string;
+  condition: string;
+  reached: boolean;
+  matched: boolean;
+  outcome: string;
+  supporting_values: Record<string, unknown>;
+}
+
+export interface ClaimSlaState {
+  hours_in_status: number;
+  reminders_sent: number;
+  last_reminder_at: string | null;
+  next_reminder_eligible: boolean;
+  next_reminder_at: string | null;
+  auto_close_eligible: boolean;
+  review_breached: boolean;
+}
+
+export interface TriageSummary {
+  has_intake_trace?: boolean;
+  is_seeded_historical?: boolean;
+  rule: string | null;
+  reason: string | null;
+  evaluated_at?: string | null;
   flags: string[];
+  flag_details?: FlagDetail[];
+  decision_trace?: DecisionTraceEntry[] | null;
+  gross_estimate_inr?: number;
+  depreciation_total_inr?: number;
   estimated_payable_inr: number;
   deductible_inr: number;
   ncb_at_stake_inr: number;
   zero_dep_applied: boolean;
+  prior_approved_claims?: number;
   car_age_months: number;
   breakdown: DepreciationLine[];
 }
@@ -178,13 +220,22 @@ export interface ClaimDetailResponse {
   }>;
   triage?: TriageSummary;
   live_payout?: {
+    rule?: string;
+    reason?: string;
+    flags?: string[];
+    flag_details?: FlagDetail[];
+    decision_trace?: DecisionTraceEntry[];
+    gross_estimate_inr?: number;
+    depreciation_total_inr?: number;
     estimated_payable_inr: number;
     deductible_inr: number;
     ncb_at_stake_inr: number;
     zero_dep_applied: boolean;
+    prior_approved_claims?: number;
     car_age_months: number;
     breakdown: DepreciationLine[];
   };
+  sla?: ClaimSlaState;
   notifications?: OutboxNotification[];
 }
 
@@ -206,8 +257,20 @@ export function fetchClaimsQueue(params: {
   status: string;
   type: string;
   sort: string;
+  flag?: string;
+  network?: string;
+  sla_risk?: string;
 }): Promise<ClaimsQueueResponse> {
-  const qs = new URLSearchParams(params);
+  const clean: Record<string, string> = {
+    search: params.search,
+    status: params.status,
+    type: params.type,
+    sort: params.sort,
+  };
+  if (params.flag) clean.flag = params.flag;
+  if (params.network) clean.network = params.network;
+  if (params.sla_risk) clean.sla_risk = params.sla_risk;
+  const qs = new URLSearchParams(clean);
   return opsFetch<ClaimsQueueResponse>(`/claims?${qs}`);
 }
 
@@ -313,5 +376,85 @@ export function runSlaNow(now?: string): Promise<SlaActionResult> {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(now ? { now } : {}),
+  });
+}
+
+// --- Level 3: Claims Reviewer Copilot --------------------------------------
+
+export interface CopilotRecommendation {
+  claim_reference: string;
+  executive_summary: string;
+  current_status: string;
+  review_reason: string;
+  policy_findings: string;
+  payout_assessment: {
+    engine_estimated_payable_inr: number;
+    engine_rule: string;
+    explanation: string;
+  };
+  risk_assessment: { flags: string[]; explanation: string };
+  evidence_assessment: { missing_documents: string[]; concerns: string };
+  recommended_action: {
+    action: string;
+    rationale: string;
+    clause_refs: string[];
+  };
+  customer_message_draft: string;
+  confidence: "low" | "medium" | "high";
+  limitations: string[];
+}
+
+export interface CopilotTraceEntry {
+  step: number;
+  type: "model" | "tool" | "error";
+  tool?: string;
+  arguments?: unknown;
+  result_summary?: string;
+  detail?: string;
+}
+
+export interface CopilotInvestigation {
+  id: number;
+  claim_id: string;
+  officer_id: string;
+  request: string;
+  status: "completed" | "failed" | "accepted" | "edited" | "dismissed";
+  model: string;
+  recommendation: CopilotRecommendation | null;
+  edited_recommendation: CopilotRecommendation | null;
+  trace: CopilotTraceEntry[];
+  iterations: number;
+  tool_calls: number;
+  error: string | null;
+  created_at: string;
+  decided_at: string | null;
+  decision_note: string | null;
+}
+
+export function fetchCopilotConfig(): Promise<{ configured: boolean; model: string | null }> {
+  return opsFetch<{ configured: boolean; model: string | null }>("/copilot/config");
+}
+
+export function runCopilotInvestigation(claimId: string, request: string): Promise<{ investigation: CopilotInvestigation }> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/copilot/investigate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request }),
+  });
+}
+
+export function fetchCopilotInvestigations(claimId: string): Promise<{ investigations: CopilotInvestigation[] }> {
+  return opsFetch(`/claims/${encodeURIComponent(claimId)}/copilot/investigations`);
+}
+
+export function decideCopilotInvestigation(
+  investigationId: number,
+  decision: "accepted" | "edited" | "dismissed",
+  payload: { decision_note?: string; edited_recommendation?: CopilotRecommendation } = {},
+): Promise<{ investigation: CopilotInvestigation }> {
+  return opsFetch(`/copilot/investigations/${investigationId}/decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ decision, ...payload }),
   });
 }
